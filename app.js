@@ -537,7 +537,7 @@ async function routeView() {
 
 // ---------- Finance: main screen ----------
 // ---------- Finance range & type filter state ----------
-let financeRange = 'thisMonth'; // thisMonth | lastMonth | twoMonthsAgo | last3Months | last6Months | lastYear | last2Years | allTime
+let financeRange = 'thisMonth'; // upcoming | thisMonth | lastMonth | twoMonthsAgo | last3Months | last6Months | lastYear | last2Years | allTime
 let financeTypeFilter = null; // null | 'income' | 'expense' | 'transfer'
 let financeSortBy = 'date'; // date | amount
 // Category / store dropdowns beside the search bar, plus the search text itself. All
@@ -546,7 +546,7 @@ let financeSortBy = 'date'; // date | amount
 let financeCategoryFilter = '';
 let financeStoreFilter = '';
 let financeSearchQuery = '';
-const FINANCE_RANGE_LABELS = { thisMonth: 'This month', lastMonth: 'Last month', twoMonthsAgo: '2 months ago', threeMonthsAgo: '3 months ago', last3Months: 'Last 3 months', last6Months: 'Last 6 months', lastYear: 'Last year', last2Years: 'Last 2 years', allTime: 'All time' };
+const FINANCE_RANGE_LABELS = { upcoming: 'Upcoming', thisMonth: 'This month', lastMonth: 'Last month', twoMonthsAgo: '2 months ago', threeMonthsAgo: '3 months ago', last3Months: 'Last 3 months', last6Months: 'Last 6 months', lastYear: 'Last year', last2Years: 'Last 2 years', allTime: 'All time' };
 // Turns [{name:'August',year:2026}, {name:'July',year:2026}, {name:'June',year:2026}]
 // (newest first) into "August, July & June 2026" — or, on the rare window that crosses
 // a year boundary (e.g. Nov/Dec/Jan), into "January 2026, December & November 2025".
@@ -572,6 +572,7 @@ function getFinanceRangeLabel(range) {
   const now = new Date();
   const y = now.getFullYear(), m = now.getMonth();
   const monthYear = (offset) => new Date(y, m + offset, 1).toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+  if (range === 'upcoming') return 'Upcoming (after today)';
   if (range === 'thisMonth') return monthYear(0);
   if (range === 'lastMonth') return monthYear(-1);
   if (range === 'twoMonthsAgo') return monthYear(-2);
@@ -590,6 +591,8 @@ function fmtISO(d) { return `${d.getFullYear()}-${String(d.getMonth() + 1).padSt
 function getFinanceRangeBounds(range) {
   const now = new Date();
   const y = now.getFullYear(), m = now.getMonth();
+  // Upcoming = anything dated after today (e.g. a pay entered ahead of payday), however far out.
+  if (range === 'upcoming') return { start: fmtISO(new Date(y, m, now.getDate() + 1)), end: '9999-12-31' };
   if (range === 'lastMonth') return { start: fmtISO(new Date(y, m - 1, 1)), end: fmtISO(new Date(y, m, 0)) };
   if (range === 'twoMonthsAgo') return { start: fmtISO(new Date(y, m - 2, 1)), end: fmtISO(new Date(y, m - 1, 0)) };
   if (range === 'threeMonthsAgo') return { start: fmtISO(new Date(y, m - 3, 1)), end: fmtISO(new Date(y, m - 2, 0)) };
@@ -709,6 +712,13 @@ async function renderFinanceMain() {
   await loadEntryTagNames();
   const payeeById = Object.fromEntries(payees.map((p) => [p.id, p]));
 
+  // Future-dated entries never fall in "This month" or the earlier ranges, so they get their
+  // own Upcoming pill — shown only while there's at least one. If the last one's date has
+  // passed while Upcoming was selected, drop back to the default.
+  const today = todayStr();
+  const upcomingCount = entries.filter((e) => e.date > today).length;
+  if (financeRange === 'upcoming' && !upcomingCount) financeRange = 'thisMonth';
+
   const { start, end } = getFinanceRangeBounds(financeRange);
   const inRange = entries.filter((e) => e.date >= start && e.date <= end);
 
@@ -741,6 +751,7 @@ async function renderFinanceMain() {
     </div>
 
     <div class="chip-row">
+      ${upcomingCount ? `<button class="chip ${financeRange==='upcoming'?'active':''}" onclick="setFinanceRange('upcoming')"><i class="ti ti-calendar-event" style="font-size:12px;vertical-align:-1px"></i> Upcoming · ${upcomingCount}</button>` : ''}
       <button class="chip ${financeRange==='thisMonth'?'active':''}" onclick="setFinanceRange('thisMonth')">${getFinanceRangeLabel('thisMonth')}</button>
       <button class="chip ${financeRange==='last3Months'?'active':''}" onclick="setFinanceRange('last3Months')">Last 3 months</button>
       <button class="chip ${financeRange==='lastMonth'?'active':''}" onclick="setFinanceRange('lastMonth')">${getFinanceRangeLabel('lastMonth')}</button>
