@@ -30,6 +30,7 @@ const Auth = {
   email: null,
   _tokenExpiry: 0,
   _onSignedIn: null,
+  sessionExpired: false,      // true while the reconnect banner is up — drives the "Login expired" pill
   _initialized: false,
   _started: false,            // true once the app's init() has run — it must only ever run once
   _renewal: null,             // in-flight silent renewal (shared, so 6 sync calls don't fire 6 prompts)
@@ -236,6 +237,8 @@ const Auth = {
       `;
       document.body.appendChild(banner);
     }
+    this.sessionExpired = true;
+    this._refreshPill();
     if (banner.style.display === 'flex') return; // already showing, don't re-render the button
     banner.style.display = 'flex';
     this._renderGoogleButton('authBannerBtn', { theme: 'outline', size: 'small', text: 'signin', shape: 'pill' }, false);
@@ -244,6 +247,20 @@ const Auth = {
   hideBanner() {
     const banner = document.getElementById('authBanner');
     if (banner) banner.style.display = 'none';
+    if (this.sessionExpired) { this.sessionExpired = false; this._refreshPill(); }
+  },
+
+  // Tapping the "Login expired" pill: bring the banner back into view (re-drawing its
+  // Google button) and try one immediate silent renewal, skipping the back-off wait.
+  reconnect() {
+    const banner = document.getElementById('authBanner');
+    if (banner) banner.style.display = 'none';
+    this.showBanner();
+    this._silentRenew({ force: true });
+  },
+
+  _refreshPill() {
+    if (typeof renderSyncPill === 'function') { try { renderSyncPill(); } catch (e) {} }
   },
 
   // Google's own button always works, even when One Tap is in its cool-down period —

@@ -81,6 +81,17 @@ function renderSyncPill() {
   const pill = document.getElementById('syncPill');
   const text = document.getElementById('syncText');
   pill.className = 'status-pill ' + Sync.status;
+  // An expired Google login outranks every sync state: nothing can sync until it's
+  // renewed, so say that plainly instead of a vague "Pending". Tapping it reconnects.
+  if (typeof Auth !== 'undefined' && Auth.sessionExpired) {
+    pill.className = 'status-pill expired';
+    pill.innerHTML = `<i class="ti ti-lock"></i> <span>Login expired</span>`;
+    pill.onclick = () => Auth.reconnect();
+    pill.title = 'Your Google login expired. Tap to sign in again.';
+    return;
+  }
+  pill.onclick = null;
+  pill.title = '';
   const map = { synced: ['ti-check', 'Synced'], syncing: ['ti-refresh', 'Syncing…'], pending: ['ti-clock', 'Pending'], offline: ['ti-cloud-off', 'Not connected'] };
   const [icon, label] = map[Sync.status] || map.offline;
   pill.innerHTML = `<i class="ti ${icon}"></i> <span>${label}</span>`;
@@ -193,6 +204,10 @@ $fab.addEventListener('click', () => {
 // for every screen change below, and restoring from it on popstate — once those are
 // genuinely exhausted, back correctly falls through to actually leaving the app.
 window.addEventListener('popstate', (e) => {
+  // The photo/PDF viewer adds its own history entry so the phone's back button closes
+  // it. Those pops must stop here — falling through to route() would redraw the screen
+  // underneath, wiping a half-filled form.
+  if (typeof MediaViewer !== 'undefined' && MediaViewer.handlePopState()) return;
   if (e.state && e.state.tab) {
     isHandlingPopState = true;
     currentTab = e.state.tab;
@@ -2163,7 +2178,7 @@ async function renderEntryDetail() {
         ${entry.description ? `<p class="pd-desc"><span>Description:</span> ${esc(entry.description)}</p>` : ''}
         ${extraRows.map(([k, v]) => `<p class="pd-desc"><span>${k}:</span> ${esc(v)}</p>`).join('')}
         ${receipt ? `
-          <div class="pd-receipt-head"><span>Receipt</span><a href="${receiptOpen}" target="_blank" rel="noopener">${receipt.isImage ? 'Open full size' : 'Open'} <i class="ti ti-external-link"></i></a></div>
+          <div class="pd-receipt-head"><span>Receipt</span><a href="${receiptOpen}" target="_blank" rel="noopener"${receipt.isImage ? ' data-hb-image="1"' : ''}>${receipt.isImage ? 'Open full size' : 'Open'} <i class="ti ti-external-link"></i></a></div>
           ${receipt.isImage
             ? `<a class="pd-receipt" href="${receiptOpen}" target="_blank" rel="noopener"><img src="${receipt.url}" alt="Receipt"></a>`
             : `<a class="pd-receipt-file" href="${receiptOpen}" target="_blank" rel="noopener"><i class="ti ti-file-text"></i> View receipt</a>`}
@@ -2234,6 +2249,224 @@ function renderLinkPreviewList(links, label) {
   if (!links || !links.length) return '';
   return links.map((l, i) => renderLinkPreview(l, links.length > 1 ? `${label} ${i + 1}` : label)).join('');
 }
+
+// ---------- In-app photo & PDF viewer ----------
+// Tapping a Drive photo or PDF used to open Drive's own file page in a separate browser
+// window — and Drive's page asks "which Google account?" whenever the browser has more
+// than one signed in (or none), every single time. Now every Drive file link in the app
+// opens HERE instead, so nothing ever asks:
+//   • photos load full-size from Drive's thumbnail address (the same one the in-app
+//     thumbnails already use), which serves link-shared files without any account check;
+//   • PDFs show in Drive's embeddable preview, which likewise needs no account for
+//     link-shared files.
+// "Open in Drive" is still offered, with authuser= set to the account signed in to
+// Homebase so Drive opens straight in that account instead of asking.
+// Works by intercepting clicks on Drive file links app-wide, so no individual screen
+// needed changing — and old-format saved links are handled too (the file ID is the same).
+const MediaViewer = {
+  _el: null,
+  _pushedHistory: false,
+  _ignoreNextPop: false,
+  _z: { scale: 1, x: 0, y: 0 },
+
+  fileIdFromUrl(url) {
+    if (!url || !/^https:\/\/(drive|docs)\.google\.com\//.test(url)) return null;
+    const m = url.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) || url.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+    return m ? m[1] : null;
+  },
+
+  driveUrl(fileId) {
+    const email = (typeof Auth !== 'undefined' && Auth.email) ? Auth.email : '';
+    return `https://drive.google.com/file/d/${fileId}/view` + (email ? `?authuser=${encodeURIComponent(email)}` : '');
+  },
+
+  open(fileId, isImage, label) {
+    // Already showing something (rare — e.g. a link tapped through the viewer)? Swap the
+    // content but keep the one history entry, so back still closes it in one press.
+    const keepHistory = this._pushedHistory;
+    if (this._el) this._teardown();
+    const el = document.createElement('div');
+    el.className = 'mv';
+    el.setAttribute('role', 'dialog');
+    el.setAttribute('aria-modal', 'true');
+    el.setAttribute('aria-label', isImage ? 'Photo' : 'PDF');
+    el.innerHTML = `
+      <div class="mv-top">
+        <span class="mv-label"></span>
+        <button class="mv-close" aria-label="Close"><i class="ti ti-x"></i></button>
+      </div>
+      <div class="mv-stage ${isImage ? 'mv-stage-img' : 'mv-stage-pdf'}">
+        <div class="mv-loading"><i class="ti ti-loader-2"></i></div>
+      </div>
+      ${isImage ? '<p class="mv-hint">Pinch or double-tap to zoom · swipe down to close</p>' : ''}
+      <div class="mv-bottom">
+        <a class="mv-drive" href="${this.driveUrl(fileId)}" target="_blank" rel="noopener" data-hb-passthrough="1"><i class="ti ti-external-link"></i> Open in Drive</a>
+      </div>`;
+    el.querySelector('.mv-label').textContent = label || (isImage ? 'Photo' : 'PDF');
+    el.querySelector('.mv-close').onclick = () => this.close();
+    document.body.appendChild(el);
+    document.body.classList.add('mv-open');
+    this._el = el;
+
+    const stage = el.querySelector('.mv-stage');
+    if (isImage) {
+      const img = new Image();
+      img.className = 'mv-img';
+      img.alt = label || 'Photo';
+      img.draggable = false;
+      img.onload = () => { const l = stage.querySelector('.mv-loading'); if (l) l.remove(); };
+      // If the full-size image can't be served (very old upload, odd format), fall back
+      // to Drive's preview — still in the app, still no account prompt.
+      img.onerror = () => { stage.className = 'mv-stage mv-stage-pdf'; this._showPreview(stage, fileId); const h = el.querySelector('.mv-hint'); if (h) h.remove(); };
+      img.src = `https://drive.google.com/thumbnail?id=${fileId}&sz=w2000`;
+      stage.appendChild(img);
+      this._z = { scale: 1, x: 0, y: 0 };
+      this._bindGestures(stage, img);
+    } else {
+      this._showPreview(stage, fileId);
+    }
+
+    // Back button closes the viewer instead of leaving the screen.
+    if (keepHistory) { this._pushedHistory = true; }
+    else try { history.pushState(Object.assign({}, history.state || {}, { hbViewer: 1 }), ''); this._pushedHistory = true; } catch (e) { this._pushedHistory = false; }
+    this._onKey = (e) => { if (e.key === 'Escape') this.close(); };
+    document.addEventListener('keydown', this._onKey);
+  },
+
+  _showPreview(stage, fileId) {
+    const frame = document.createElement('iframe');
+    frame.className = 'mv-frame';
+    frame.src = `https://drive.google.com/file/d/${fileId}/preview`;
+    frame.setAttribute('allow', 'autoplay');
+    frame.onload = () => { const l = stage.querySelector('.mv-loading'); if (l) l.remove(); };
+    stage.querySelectorAll('img').forEach((n) => n.remove());
+    stage.appendChild(frame);
+  },
+
+  isOpen() { return !!this._el; },
+
+  _teardown() {
+    if (this._el) this._el.remove();
+    this._el = null;
+    document.body.classList.remove('mv-open');
+    if (this._onKey) document.removeEventListener('keydown', this._onKey);
+  },
+
+  close() {
+    if (!this._el) return;
+    this._teardown();
+    // Remove the viewer's own history entry; the pop it causes is swallowed by
+    // handlePopState so the screen underneath isn't redrawn.
+    if (this._pushedHistory) {
+      this._pushedHistory = false;
+      this._ignoreNextPop = true;
+      history.back();
+    }
+  },
+
+  // Called first thing from the app's popstate handler. Returns true when the pop
+  // belonged to the viewer (closing it), so the handler must not redraw anything.
+  handlePopState() {
+    if (this._ignoreNextPop) { this._ignoreNextPop = false; return true; }
+    if (this._el) { this._pushedHistory = false; this.close(); return true; }
+    return false;
+  },
+
+  // Pinch / double-tap zoom, drag to pan when zoomed, swipe down to close when not.
+  // Done by hand because the app's viewport disables the browser's own pinch-zoom.
+  _bindGestures(stage, img) {
+    const pts = new Map();
+    let pinchStart = null, panStart = null, swipeStartY = null, lastTap = 0, moved = false;
+    const apply = (animate) => {
+      const z = this._z;
+      img.style.transition = animate ? 'transform 0.2s ease' : 'none';
+      img.style.transform = `translate(${z.x}px, ${z.y}px) scale(${z.scale})`;
+    };
+    const clamp = () => {
+      const z = this._z;
+      z.scale = Math.min(5, Math.max(1, z.scale));
+      if (z.scale === 1) { z.x = 0; z.y = 0; return; }
+      const r = stage.getBoundingClientRect();
+      const maxX = (img.clientWidth * z.scale - r.width) / 2 + 40;
+      const maxY = (img.clientHeight * z.scale - r.height) / 2 + 40;
+      z.x = Math.max(-Math.max(maxX, 0), Math.min(Math.max(maxX, 0), z.x));
+      z.y = Math.max(-Math.max(maxY, 0), Math.min(Math.max(maxY, 0), z.y));
+    };
+    const dist = () => { const [a, b] = [...pts.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
+
+    stage.addEventListener('pointerdown', (e) => {
+      stage.setPointerCapture(e.pointerId);
+      pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      moved = false;
+      if (pts.size === 2) { pinchStart = { d: dist(), scale: this._z.scale }; panStart = null; swipeStartY = null; }
+      else if (pts.size === 1) {
+        panStart = { x: e.clientX, y: e.clientY, zx: this._z.x, zy: this._z.y };
+        swipeStartY = this._z.scale === 1 ? e.clientY : null;
+      }
+    });
+    stage.addEventListener('pointermove', (e) => {
+      if (!pts.has(e.pointerId)) return;
+      pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pts.size === 2 && pinchStart) {
+        moved = true;
+        this._z.scale = Math.min(5, Math.max(1, pinchStart.scale * dist() / pinchStart.d));
+        clamp(); apply(false);
+      } else if (pts.size === 1 && panStart) {
+        const dx = e.clientX - panStart.x, dy = e.clientY - panStart.y;
+        if (Math.abs(dx) + Math.abs(dy) > 8) moved = true;
+        if (this._z.scale > 1) {
+          this._z.x = panStart.zx + dx; this._z.y = panStart.zy + dy; clamp(); apply(false);
+        } else if (swipeStartY !== null && dy > 0) {
+          img.style.transition = 'none';
+          img.style.transform = `translateY(${dy}px)`;
+          this._el.style.backgroundColor = `rgba(20,18,24,${Math.max(0.4, 1 - dy / 400)})`;
+        }
+      }
+    });
+    const end = (e) => {
+      if (!pts.has(e.pointerId)) return;
+      const startY = swipeStartY;
+      pts.delete(e.pointerId);
+      if (pts.size < 2) pinchStart = null;
+      if (pts.size === 0) {
+        if (startY !== null && this._z.scale === 1 && e.clientY - startY > 110) { this.close(); return; }
+        if (this._el) this._el.style.backgroundColor = '';
+        if (!moved) {
+          const now = Date.now();
+          if (now - lastTap < 300) { this._z = this._z.scale > 1 ? { scale: 1, x: 0, y: 0 } : { scale: 2.5, x: 0, y: 0 }; lastTap = 0; }
+          else lastTap = now;
+        }
+        clamp(); apply(true);
+        panStart = null; swipeStartY = null;
+      } else if (pts.size === 1) {
+        const [p] = [...pts.values()];
+        panStart = { x: p.x, y: p.y, zx: this._z.x, zy: this._z.y };
+      }
+    };
+    stage.addEventListener('pointerup', end);
+    stage.addEventListener('pointercancel', end);
+    stage.addEventListener('wheel', (e) => { // trackpad / mouse wheel zoom on desktop
+      e.preventDefault();
+      this._z.scale *= e.deltaY < 0 ? 1.15 : 1 / 1.15;
+      clamp(); apply(false);
+    }, { passive: false });
+  }
+};
+
+// One app-wide listener: any tap on a link to a Drive file opens it in the viewer.
+// Ctrl/Cmd-click (or middle-click) on desktop still opens Drive in a new tab as usual.
+document.addEventListener('click', (e) => {
+  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  const a = e.target.closest && e.target.closest('a[href]');
+  if (!a || a.dataset.hbPassthrough) return;
+  const fileId = MediaViewer.fileIdFromUrl(a.href);
+  if (!fileId) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const img = a.querySelector('img');
+  const isImage = !!img || a.dataset.hbImage === '1';
+  MediaViewer.open(fileId, isImage, (img && img.alt) || '');
+}, true);
 
 async function editEntry() {
   const entry = await DB.get('entries', currentEntryId);
@@ -2935,7 +3168,7 @@ function renderEntryReceiptSection() {
     return `
       ${entryReceiptLink.isImage ? `<img src="${entryReceiptLink.url}" style="width:100%;border-radius:10px;margin-bottom:10px;display:block">` : `<p style="font-size:12px;color:var(--ink-soft);margin-bottom:10px"><i class="ti ti-file"></i> Receipt attached</p>`}
       <div style="display:flex;gap:8px">
-        <a href="${entryReceiptLink.viewUrl || entryReceiptLink.url}" target="_blank" rel="noopener" class="btn" style="text-align:center;text-decoration:none">View full</a>
+        <a href="${entryReceiptLink.viewUrl || entryReceiptLink.url}" target="_blank" rel="noopener"${entryReceiptLink.isImage ? ' data-hb-image="1"' : ''} class="btn" style="text-align:center;text-decoration:none">View full</a>
         <button type="button" class="btn" style="background:var(--red-soft);color:var(--red);border-color:var(--red)" onclick="removeEntryReceipt()">Remove</button>
       </div>
     `;
