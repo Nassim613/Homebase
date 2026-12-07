@@ -8,6 +8,21 @@
 //
 // GOOGLE_CLIENT_ID must exactly match the one in google-apps-script.gs's
 // GOOGLE_CLIENT_ID constant — this is what proves a token was issued for OUR app.
+//
+// How an expired token is handled (and why):
+// Google ID tokens only last about an hour. Before, the 10-second background sync
+// called ensureToken(), and when the token had run out it threw the full-screen
+// sign-in overlay over whatever was on screen — and signing back in re-ran the whole
+// app's init(), which redrew the current view and wiped a half-typed entry (and
+// started a second sync loop every time). Now:
+//   • The token is renewed silently ~5 minutes BEFORE it expires, so normally the
+//     user never notices anything.
+//   • If the silent renewal can't produce a token, background work NEVER covers the
+//     screen. Sync just pauses (shows Pending — everything is still saved on the
+//     device) and a small banner with a Google sign-in button appears above the
+//     page. Signing in from it resumes the session in place: no redraw, no re-init.
+//   • The full-screen sign-in overlay is only used at startup (nothing is being typed
+//     yet) and after an explicit Sign out.
 const GOOGLE_CLIENT_ID = '374079870242-sf3snkj4k6pcd0k2aflj8j4agmeppgvu.apps.googleusercontent.com';
 
 const Auth = {
@@ -15,6 +30,13 @@ const Auth = {
   email: null,
   _tokenExpiry: 0,
   _onSignedIn: null,
+  _initialized: false,
+  _started: false,            // true once the app's init() has run — it must only ever run once
+  _renewal: null,             // in-flight silent renewal (shared, so 6 sync calls don't fire 6 prompts)
+  _credentialWaiters: [],
+  _lastAttempt: 0,
+  _backoffMs: 60000,          // spacing between silent attempts after a failure; grows to 10 min
+  RENEW_AHEAD_MS: 5 * 60000,  // renew this long before expiry
 
   init(onSignedIn) {
     this._onSignedIn = onSignedIn;
@@ -31,41 +53,108 @@ const Auth = {
     }
 
     if (this.isTokenValid()) {
-      onSignedIn();
+      this._start();
       return;
     }
 
-    // The cached token's expired — Google ID tokens only last about an hour, so this
-    // happens on essentially every "closed the app a while ago, opened it again" case,
-    // not just once in a while. The browser's own Google session is very often still
-    // active though, so try a SILENT renewal first (Google's One Tap, invisible if it
-    // works) before ever showing the blocking sign-in screen. Previously this only got
-    // attempted underneath the sign-in screen after it was already displayed — so even
-    // a successful silent refresh still meant a visible "please sign in" flash every
-    // single time. Falls back to the real sign-in screen only if the silent attempt
-    // genuinely can't produce a token (session truly expired, One Tap suppressed after
-    // being dismissed a few times, third-party cookies blocked, etc — a real platform
-    // limit, not something fixable from here).
-    this._trySilentReauth(0);
+    // Startup with an expired token (the usual "opened the app after a while" case).
+    // Try a silent renewal first; only if that genuinely can't produce a token does the
+    // full sign-in screen appear. Nothing is being typed yet, so a full screen is fine here.
+    this._silentRenew({ force: true, showScreenIfPrompted: true }).then((ok) => {
+      if (ok) this._start();
+      else if (!this.isTokenValid()) this.showSignInScreen();
+    });
   },
 
-  _trySilentReauth(attempt) {
-    if (window.google && google.accounts && google.accounts.id) {
-      if (!this._initialized) {
-        google.accounts.id.initialize({ client_id: GOOGLE_CLIENT_ID, callback: (response) => this._handleCredential(response) });
-        this._initialized = true;
-      }
-      google.accounts.id.prompt((notification) => {
-        const gotCredential = typeof notification.isNotDisplayed === 'function' ? !notification.isNotDisplayed() && !notification.isSkippedMoment() : true;
-        if (!gotCredential && !this.isTokenValid()) this.showSignInScreen();
-        // If a credential WAS produced, _handleCredential already fired and called
-        // onSignedIn() itself — nothing further needed here.
-      });
-    } else if (attempt < 20) {
-      setTimeout(() => this._trySilentReauth(attempt + 1), 250); // up to ~5 seconds waiting for the Google library to load
-    } else {
-      this.showSignInScreen();
+  // Runs the app exactly once, then keeps the token fresh in the background.
+  _start() {
+    this.hideSignInScreen();
+    if (this._started) return;
+    this._started = true;
+    if (this._onSignedIn) this._onSignedIn();
+    setInterval(() => this._keepAlive(), 60000);
+    // Phones freeze timers while the app is in the background, so also check the
+    // moment it comes back to the front.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') this._keepAlive();
+    });
+  },
+
+  _keepAlive() {
+    if (!this._started || !navigator.onLine) return;
+    if (this.token && this._tokenExpiry - Date.now() > this.RENEW_AHEAD_MS) return; // plenty of time left
+    this._silentRenew().then((ok) => { if (!ok && !this.isTokenValid()) this.showBanner(); });
+  },
+
+  _whenGsiReady() {
+    return new Promise((resolve) => {
+      let attempt = 0;
+      const check = () => {
+        if (window.google && google.accounts && google.accounts.id) {
+          if (!this._initialized) {
+            google.accounts.id.initialize({
+              client_id: GOOGLE_CLIENT_ID,
+              callback: (response) => this._handleCredential(response),
+              auto_select: true,          // lets a returning user be renewed without a click
+              use_fedcm_for_prompt: true, // Google's current mechanism for One Tap in modern browsers
+              cancel_on_tap_outside: false
+            });
+            this._initialized = true;
+          }
+          resolve(true);
+        } else if (attempt++ < 20) {
+          setTimeout(check, 250); // up to ~5 seconds waiting for the Google library to load
+        } else {
+          resolve(false);
+        }
+      };
+      check();
+    });
+  },
+
+  // Asks Google for a fresh token without user interaction. Resolves true if a valid
+  // token is in hand afterwards. Never shows the full-screen overlay by itself (except
+  // the startup path, which asks for it). Attempts are spaced out after failures so a
+  // Google prompt card doesn't pop up every 10 seconds when renewal can't work.
+  _silentRenew({ force = false, showScreenIfPrompted = false } = {}) {
+    if (this._renewal) return this._renewal;
+    if (!force && Date.now() - this._lastAttempt < this._backoffMs) {
+      return Promise.resolve(this.isTokenValid());
     }
+    this._lastAttempt = Date.now();
+
+    this._renewal = this._whenGsiReady().then((ready) => new Promise((resolve) => {
+      if (!ready) { resolve(false); return; }
+      let done = false;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        this._credentialWaiters = this._credentialWaiters.filter((w) => w !== onCredential);
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      const onCredential = () => finish(true);
+      this._credentialWaiters.push(onCredential);
+      // Safety net: if Google never reports back, don't hang the sync forever.
+      const timer = setTimeout(() => finish(this.isTokenValid()), 15000);
+
+      google.accounts.id.prompt((n) => {
+        // Only "it's over" notices end the wait. The first notice is often just
+        // "displayed", which arrives BEFORE any token — treating that as failure is
+        // what used to make the sign-in screen appear even when renewal would work.
+        const has = (fn) => typeof n[fn] === 'function' && n[fn]();
+        if (showScreenIfPrompted && has('isDisplayed')) this.showSignInScreen();
+        if (has('isNotDisplayed') || has('isSkippedMoment') || has('isDismissedMoment')) {
+          // A credential can land a moment after the "dismissed" notice — give it a beat.
+          setTimeout(() => finish(this.isTokenValid()), 600);
+        }
+      });
+    })).then((ok) => {
+      this._renewal = null;
+      this._backoffMs = ok ? 60000 : Math.min(this._backoffMs * 2, 10 * 60000);
+      return ok;
+    });
+    return this._renewal;
   },
 
   _handleCredential(response) {
@@ -75,11 +164,23 @@ const Auth = {
     this.token = token;
     this.email = payload.email;
     this._tokenExpiry = payload.exp * 1000;
+    this._backoffMs = 60000;
     localStorage.setItem('hb_auth_token', token);
     localStorage.setItem('hb_auth_expiry', String(this._tokenExpiry));
     localStorage.setItem('hb_auth_email', payload.email);
     this.hideSignInScreen();
-    if (this._onSignedIn) this._onSignedIn();
+    this.hideBanner();
+    this._credentialWaiters.slice().forEach((w) => w());
+
+    if (!this._started) {
+      this._start();
+    } else {
+      // Already running — this was a renewal or a reconnect. Resume in place: push
+      // anything that queued up while signed out, but do NOT redraw the screen
+      // (a form may be half filled in). The regular poll handles redraws safely.
+      if (typeof renderHeader === 'function') { try { renderHeader(); } catch (e) {} }
+      if (typeof Sync !== 'undefined' && Sync.fullSync) Sync.fullSync().catch(() => {});
+    }
   },
 
   _decodeJwt(token) {
@@ -92,7 +193,9 @@ const Auth = {
     return !!this.token && this._tokenExpiry > Date.now() + 60000; // 1-minute safety buffer
   },
 
+  // ---------- Full-screen sign-in (startup and after Sign out only) ----------
   showSignInScreen() {
+    this.hideBanner();
     let overlay = document.getElementById('authOverlay');
     if (!overlay) {
       overlay = document.createElement('div');
@@ -106,31 +209,57 @@ const Auth = {
       document.body.appendChild(overlay);
     }
     overlay.style.display = 'flex';
-    this._tryRenderButton(0);
-  },
-
-  // The Google Sign-In library can occasionally still be loading when this first runs
-  // (slow connection, etc) — rather than silently leaving the screen with no button,
-  // retry briefly until it's ready.
-  _tryRenderButton(attempt) {
-    if (window.google && google.accounts && google.accounts.id) {
-      if (!this._initialized) {
-        google.accounts.id.initialize({ client_id: GOOGLE_CLIENT_ID, callback: (response) => this._handleCredential(response) });
-        this._initialized = true;
-      }
-      google.accounts.id.renderButton(document.getElementById('googleSignInBtn'), { theme: 'filled_black', size: 'large', text: 'signin_with' });
-      google.accounts.id.prompt(); // also offers One Tap if a Google session is already active
-    } else if (attempt < 20) {
-      setTimeout(() => this._tryRenderButton(attempt + 1), 250); // up to ~5 seconds total
-    } else {
-      const btn = document.getElementById('googleSignInBtn');
-      if (btn) btn.innerHTML = '<p style="font-size:12px;color:var(--red,#C9564F)">Couldn\'t load Google Sign-In — check your connection and reload.</p>';
-    }
+    this._renderGoogleButton('googleSignInBtn', { theme: 'filled_black', size: 'large', text: 'signin_with' }, true);
   },
 
   hideSignInScreen() {
     const overlay = document.getElementById('authOverlay');
     if (overlay) overlay.style.display = 'none';
+  },
+
+  // ---------- Non-blocking "session expired" banner ----------
+  // Sits above everything (including the desktop form dialog) but covers only a strip
+  // at the top — the page and any open form stay fully usable underneath it.
+  showBanner() {
+    const overlay = document.getElementById('authOverlay');
+    if (overlay && overlay.style.display !== 'none') return; // full screen already up
+    let banner = document.getElementById('authBanner');
+    if (!banner) {
+      banner = document.createElement('div');
+      banner.id = 'authBanner';
+      banner.setAttribute('role', 'status');
+      banner.style.cssText = 'position:fixed;top:calc(10px + env(safe-area-inset-top));left:50%;transform:translateX(-50%);width:calc(100% - 24px);max-width:456px;z-index:500;display:flex;align-items:center;gap:10px;padding:10px 12px;background:#F5E3C4;border:1px solid #E3A94E;border-radius:14px;box-shadow:0 8px 24px rgba(43,38,64,0.12);font-size:12px;line-height:1.4;color:#6B4A12';
+      banner.innerHTML = `
+        <i class="ti ti-lock" style="font-size:18px;flex-shrink:0" aria-hidden="true"></i>
+        <div style="flex:1;min-width:0">Your Google session expired. Keep working — your entries are saved and will sync once you reconnect.</div>
+        <div id="authBannerBtn" style="flex-shrink:0"></div>
+      `;
+      document.body.appendChild(banner);
+    }
+    if (banner.style.display === 'flex') return; // already showing, don't re-render the button
+    banner.style.display = 'flex';
+    this._renderGoogleButton('authBannerBtn', { theme: 'outline', size: 'small', text: 'signin', shape: 'pill' }, false);
+  },
+
+  hideBanner() {
+    const banner = document.getElementById('authBanner');
+    if (banner) banner.style.display = 'none';
+  },
+
+  // Google's own button always works, even when One Tap is in its cool-down period —
+  // tapping it opens Google's account picker as a popup, leaving the page untouched.
+  _renderGoogleButton(elId, options, alsoPrompt) {
+    this._whenGsiReady().then((ready) => {
+      const el = document.getElementById(elId);
+      if (!el) return;
+      if (!ready) {
+        el.innerHTML = '<p style="font-size:12px;color:var(--red,#C9564F);margin:0">Couldn\'t load Google Sign-In — check your connection and reload.</p>';
+        return;
+      }
+      el.innerHTML = '';
+      google.accounts.id.renderButton(el, options);
+      if (alsoPrompt) google.accounts.id.prompt(); // also offers One Tap if a Google session is active
+    });
   },
 
   signOut() {
@@ -142,22 +271,15 @@ const Auth = {
     this.showSignInScreen();
   },
 
-  // Call before any sync request. Returns a valid token, silently refreshing via a
-  // still-active Google session if possible — only falls back to the visible sign-in
-  // screen if that doesn't work. Returns null if no valid token could be obtained,
-  // which callers treat the same as "not connected."
+  // Call before any sync request. Returns a valid token, silently renewing it via a
+  // still-active Google session if possible. If that can't be done, it shows the small
+  // reconnect banner (never the full-screen overlay) and returns null, which callers
+  // treat the same as "not connected" — the change stays saved locally as pending.
   async ensureToken() {
     if (this.isTokenValid()) return this.token;
-    return new Promise((resolve) => {
-      if (window.google && google.accounts && google.accounts.id) {
-        google.accounts.id.prompt(() => {
-          resolve(this.isTokenValid() ? this.token : null);
-          if (!this.isTokenValid()) this.showSignInScreen();
-        });
-      } else {
-        this.showSignInScreen();
-        resolve(null);
-      }
-    });
+    const ok = await this._silentRenew();
+    if (ok && this.isTokenValid()) return this.token;
+    if (this._started) this.showBanner();
+    return null;
   }
 };
