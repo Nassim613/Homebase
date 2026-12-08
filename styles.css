@@ -35,6 +35,20 @@ header.top .back i { font-size: 20px; cursor: pointer; }
 .status-pill.syncing, .status-pill.pending { color: var(--rose); background: var(--rose-soft); }
 .status-pill.offline { color: var(--ink-soft); background: var(--line); }
 
+/* Sync progress inside the pill (renderSyncPill / Sync.beginRun). The fill sits behind
+   the icon and label; a running pill keeps a fixed minimum width so the header doesn't
+   shift as the label changes from "Contacting Google…" to "Updating 4 of 17". */
+.status-pill { position: relative; overflow: hidden; white-space: nowrap; }
+.status-pill > * { position: relative; }
+.status-pill .pill-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0; display: none; transition: width 0.3s linear; }
+.status-pill.run { color: #2F5A8A; background: #E3ECF6; min-width: 150px; }
+.status-pill.run .pill-fill { background: #C8D9EC; }
+.status-pill.run.slow { color: #6B4A12; background: var(--gold-soft); }
+.status-pill.run.slow .pill-fill { background: #EDCF9C; }
+.status-pill.run.stale { color: var(--ink-soft); background: var(--line); }
+.status-pill.error { color: var(--red); background: var(--red-soft); cursor: pointer; }
+.pill-spin { display: inline-block; animation: spin 1s linear infinite; }
+
 main { flex: 1; padding: 4px 20px 100px; }
 .view { display: none; }
 .view.active { display: block; animation: fadein 0.2s ease; }
@@ -323,6 +337,7 @@ kbd { font-family: inherit; font-size: 11px; color: var(--ink-soft); border: 1px
   .sidebar-who p { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 4px; }
   .sidebar-who .header-status { display: flex; align-items: center; }
   .sidebar-who .status-pill { font-size: 11px; padding: 3px 9px; }
+  .sidebar-who .status-pill.run { min-width: 140px; }
   .sidebar-who #manualRefreshStatus { top: 32px !important; left: 0; right: auto !important; }
 
   /* Lists and settings screens sit in a narrower column than Finance and the reports */

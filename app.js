@@ -77,24 +77,90 @@ function renderHeader() {
   if (avatar) avatar.textContent = Auth.email ? Auth.email[0].toUpperCase() : '?';
 }
 
+// "3d", "5h", "40m" — how long since this device last pulled successfully.
+function syncAgo(ts) {
+  const mins = Math.max(1, Math.round((Date.now() - ts) / 60000));
+  if (mins < 60) return mins + 'm';
+  const hours = Math.round(mins / 60);
+  if (hours < 48) return hours + 'h';
+  return Math.round(hours / 24) + 'd';
+}
+
+// Updates the pill in place rather than rebuilding it, so the progress bar can glide
+// and the spinning icon doesn't restart on every progress tick (4 a second while
+// waiting on Google).
+function setSyncPill(pill, { cls, icon, label, fill = null, spin = false }) {
+  if (!pill._built) {
+    pill.innerHTML = '<span class="pill-fill"></span><i class="ti"></i> <span class="pill-label"></span>';
+    pill._built = true;
+  }
+  const fillEl = pill.querySelector('.pill-fill');
+  const iconEl = pill.querySelector('i');
+  const labelEl = pill.querySelector('.pill-label');
+  const nextCls = 'status-pill ' + cls;
+  if (pill.className !== nextCls) pill.className = nextCls;
+  const iconCls = 'ti ' + icon + (spin ? ' pill-spin' : '');
+  if (iconEl.className !== iconCls) iconEl.className = iconCls;
+  if (labelEl.textContent !== label) labelEl.textContent = label;
+  if (fill == null) { fillEl.style.display = 'none'; fillEl.style.width = '0%'; }
+  else { fillEl.style.display = 'block'; fillEl.style.width = (Math.max(0, Math.min(1, fill)) * 100).toFixed(1) + '%'; }
+}
+
+// What the pill says while a sync run is visible: contacting → downloading (bar over
+// this device's usual pull time) → taking longer (if it runs past) → updating N of M
+// (exact) → adding recurring → sending N. See Sync.beginRun in sync.js.
+function syncRunPillState() {
+  const run = Sync._run;
+  const p = Sync.progress;
+  if (p.stage === 'updating') {
+    return { cls: 'run', icon: 'ti-list-check', label: `Updating ${p.done} of ${p.total}`, fill: p.done / p.total };
+  }
+  if (p.stage === 'recurring') return { cls: 'run', icon: 'ti-repeat', label: 'Adding recurring…' };
+  if (p.stage === 'sending') return { cls: 'run', icon: 'ti-cloud-upload', label: `Sending ${p.count}…`, spin: false };
+  // Network phase — one request to Apps Script with no progress of its own.
+  const elapsed = p.t0 ? Date.now() - p.t0 : 0;
+  const est = p.est || 6000;
+  const stale = run.staleSince;
+  if (stale && elapsed < 1000) return { cls: 'run stale', icon: 'ti-history', label: `Last synced ${syncAgo(stale)} ago` };
+  if (!p.t0 || elapsed < (stale ? 2000 : 1500)) return { cls: 'run', icon: 'ti-refresh', label: 'Contacting Google…', spin: true };
+  if (elapsed <= est) {
+    const secsLeft = Math.max(1, Math.ceil((est - elapsed) / 1000));
+    return { cls: 'run', icon: 'ti-cloud-download', label: `Downloading · ~${secsLeft}s`, fill: Math.min(0.9, elapsed / est) };
+  }
+  // Past the estimate: never hits the end and sits there — creeps from 90% toward 98%.
+  const over = elapsed - est;
+  return { cls: 'run slow', icon: 'ti-hourglass', label: 'Taking longer…', fill: 0.9 + 0.08 * (1 - Math.exp(-over / 8000)) };
+}
+
 function renderSyncPill() {
   const pill = document.getElementById('syncPill');
-  const text = document.getElementById('syncText');
-  pill.className = 'status-pill ' + Sync.status;
+  if (!pill) return;
   // An expired Google login outranks every sync state: nothing can sync until it's
   // renewed, so say that plainly instead of a vague "Pending". Tapping it reconnects.
   if (typeof Auth !== 'undefined' && Auth.sessionExpired) {
-    pill.className = 'status-pill expired';
-    pill.innerHTML = `<i class="ti ti-lock"></i> <span>Login expired</span>`;
+    setSyncPill(pill, { cls: 'expired', icon: 'ti-lock', label: 'Login expired' });
     pill.onclick = () => Auth.reconnect();
     pill.title = 'Your Google login expired. Tap to sign in again.';
     return;
   }
   pill.onclick = null;
   pill.title = '';
+  if (Sync.isRunVisible()) {
+    setSyncPill(pill, syncRunPillState());
+    return;
+  }
+  if (Sync.status === 'error') {
+    setSyncPill(pill, { cls: 'error', icon: 'ti-alert-triangle', label: "Couldn't sync" });
+    pill.onclick = () => Sync.fullSync({ visible: true });
+    pill.title = (Sync.lastPullError ? `Last sync was rejected: ${Sync.lastPullError}. ` : "Couldn't reach your Google Sheet. ") + 'Tap to try again.';
+    return;
+  }
   const map = { synced: ['ti-check', 'Synced'], syncing: ['ti-refresh', 'Syncing…'], pending: ['ti-clock', 'Pending'], offline: ['ti-cloud-off', 'Not connected'] };
-  const [icon, label] = map[Sync.status] || map.offline;
-  pill.innerHTML = `<i class="ti ${icon}"></i> <span>${label}</span>`;
+  const [icon, base] = map[Sync.status] || map.offline;
+  let label = base;
+  if (Sync.status === 'synced' && Sync.result) label = `Synced · ${Sync.result.label}`;
+  if (Sync.status === 'pending' && Sync.pendingCount > 0) label = `Pending · ${Sync.pendingCount}`;
+  setSyncPill(pill, { cls: Sync.status in map ? Sync.status : 'offline', icon, label });
 }
 
 // Manual "don't want to wait for the 10-second poll" refresh — forces an immediate
@@ -106,7 +172,7 @@ async function manualRefresh() {
   const statusEl = document.getElementById('manualRefreshStatus');
   if (btn) btn.disabled = true;
   if (icon) icon.style.animation = 'spin 0.8s linear infinite';
-  const changed = await Sync.fullSync();
+  const changed = await Sync.fullSync({ visible: true });
   if (icon) icon.style.animation = '';
   if (btn) btn.disabled = false;
   if (!Sync.FORM_VIEWS.includes(currentView)) route();
@@ -3524,6 +3590,9 @@ async function init() {
   await Sync.refreshStatus();
   route(); // render immediately with whatever's already local — don't block startup on the network
   Sync.startPolling();
+  // The launch sync is a visible run: it shows its progress in the pill from the start
+  // (old data → contacting → downloading → updating → recurring → sending → result).
+  Sync.beginRun({ visible: true });
   Sync.pullAll().then(async () => {
     // Only NOW — after a real pull attempt — check whether default categories/stores/etc
     // are actually needed. This used to run before the first pull ever had a chance to
@@ -3533,9 +3602,14 @@ async function init() {
     // repeated category duplication in the Sheet. Now it only seeds if the Sheet itself
     // genuinely had nothing to offer.
     await seedIfEmpty();
-    await processRecurringEntries(); // pull first, so we see any occurrence the Apps Script trigger already generated server-side
+    const generated = await processRecurringEntries(); // pull first, so we see any occurrence the Apps Script trigger already generated server-side
+    // Push anything this device saved while offline. Skipped when recurring entries were
+    // just generated — those are already on their way via their own pushEntry calls,
+    // and pushing them a second time in parallel is how duplicate rows happen.
+    if (!generated) await Sync.retryAllPending();
+    await Sync.endRun();
     if (currentView === 'main') route();
-  });
+  }).catch(() => Sync.endRun());
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
     // Tapping a notification focuses this window rather than opening a second copy,
@@ -5226,7 +5300,8 @@ const SYNC_PLAIN_LABEL = {
   synced: { text: 'Up to date', icon: 'ti-check', color: '#0F6E56', bg: 'var(--sage-soft)' },
   syncing: { text: 'Saving your changes…', icon: 'ti-refresh', color: 'var(--red)', bg: 'var(--rose-soft)' },
   pending: { text: 'Saving your changes…', icon: 'ti-clock', color: 'var(--red)', bg: 'var(--rose-soft)' },
-  offline: { text: 'Not connected yet', icon: 'ti-cloud-off', color: 'var(--ink-soft)', bg: 'var(--line)' }
+  offline: { text: 'Not connected yet', icon: 'ti-cloud-off', color: 'var(--ink-soft)', bg: 'var(--line)' },
+  error: { text: "Couldn't sync", icon: 'ti-alert-triangle', color: 'var(--red)', bg: 'var(--red-soft)' }
 };
 
 async function renderSyncDataPage() {
@@ -5259,7 +5334,7 @@ async function renderSyncDataPage() {
       <div class="divider" style="margin:14px 0"></div>
       <div style="display:flex;justify-content:space-between;align-items:center">
         <span class="status-pill" id="moreSyncPill" style="background:${s.bg};color:${s.color}"><i class="ti ${s.icon}"></i> <span id="moreSyncText">${s.text}</span></span>
-        <button class="btn" style="width:auto;padding:8px 14px" onclick="Sync.fullSync().then(renderSyncDataPage)">Retry now</button>
+        <button class="btn" style="width:auto;padding:8px 14px" onclick="Sync.fullSync({ visible: true }).then(renderSyncDataPage)">Retry now</button>
       </div>
       ${Sync.lastPullError ? `<p style="font-size:12px;color:var(--red);margin-top:8px"><i class="ti ti-alert-triangle"></i> Last sync was rejected: ${esc(Sync.lastPullError)}</p>` : ''}
     </div>
@@ -5798,6 +5873,7 @@ function nextOccurrence(rule, afterDateStr) {
 async function processRecurringEntries() {
   const rules = await getActiveRecurring();
   const today = todayStr();
+  let generated = 0;
   for (const rule of rules) {
     let cursor = nextOccurrence(rule, rule.lastGeneratedDate || null);
     let changed = false;
@@ -5809,6 +5885,8 @@ async function processRecurringEntries() {
         transferDirection: rule.type === 'transfer' ? (rule.transferDirection || 'out') : null,
         recurringId: rule.id, synced: false
       };
+      if (!generated) Sync.setProgress({ stage: 'recurring' }); // only shows during a visible sync run
+      generated++;
       await DB.put('entries', entry);
       Sync.pushEntry('Finance', entry).then(() => DB.put('entries', entry));
       rule.lastGeneratedDate = cursor;
@@ -5821,6 +5899,7 @@ async function processRecurringEntries() {
       Sync.pushEntry('Recurring', rule).then(() => DB.put('recurring', rule));
     }
   }
+  return generated;
 }
 
 // The car / project / car split a rule carries onto every entry it generates, in the

@@ -37,10 +37,11 @@ const SYNC_JOBS = [
 ];
 
 const Sync = {
-  status: 'offline', // 'synced' | 'syncing' | 'offline' | 'pending'
+  status: 'offline', // 'synced' | 'syncing' | 'offline' | 'pending' | 'error'
   listeners: [],
   _syncInProgress: false,
   _pullInProgress: false,
+  pendingCount: 0,
 
   onStatusChange(fn) {
     this.listeners.push(fn);
@@ -48,6 +49,106 @@ const Sync = {
   setStatus(s) {
     this.status = s;
     this.listeners.forEach((fn) => fn(s));
+  },
+  // Re-draws the pill without changing the status itself (progress ticks, results).
+  _emit() {
+    this.listeners.forEach((fn) => fn(this.status));
+  },
+
+  // ---------- Sync progress (what the header pill shows while a sync runs) ----------
+  // A "run" is one visible sync cycle: pull, apply, catch up recurring, push. Only one
+  // runs at a time; whoever starts it ends it. Background polls start a hidden run that
+  // only shows itself if it takes longer than 1.5s, so quick 10-second polls stay on
+  // "Synced" instead of flickering the header every time.
+  _run: null,
+  progress: null, // { stage: 'network' | 'updating' | 'recurring' | 'sending', ... }
+  result: null,   // { label } shown for a few seconds after a run that brought something in
+  _resultTimer: null,
+  lastPullFailed: false,
+  showPullError: false,
+  _failStreak: 0,
+  PULL_TIMES_KEY: 'hb_pullTimes',
+  LAST_PULL_KEY: 'hb_lastPullAt',
+
+  // Pull timings and the last-pull time are per device, so they live in localStorage
+  // (never synced). Storage can throw in private modes — every read/write is guarded.
+  _readLS(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  _writeLS(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* not fatal */ } },
+
+  // Median of this device's last 5 pull times — the "~6s" the bar fills over.
+  pullEstimateMs() {
+    let times = [];
+    try { times = JSON.parse(this._readLS(this.PULL_TIMES_KEY) || '[]'); } catch (e) { times = []; }
+    if (!Array.isArray(times) || !times.length) return 6000;
+    const sorted = [...times].sort((a, b) => a - b);
+    return Math.max(1500, sorted[Math.floor(sorted.length / 2)]);
+  },
+  recordPullTime(ms) {
+    let times = [];
+    try { times = JSON.parse(this._readLS(this.PULL_TIMES_KEY) || '[]'); } catch (e) { times = []; }
+    if (!Array.isArray(times)) times = [];
+    times.push(Math.round(ms));
+    this._writeLS(this.PULL_TIMES_KEY, JSON.stringify(times.slice(-5)));
+  },
+  lastPullAt() {
+    const v = Number(this._readLS(this.LAST_PULL_KEY));
+    return v > 0 ? v : null;
+  },
+
+  // Returns true if this call started the run (and so must end it).
+  beginRun({ visible = false } = {}) {
+    if (this._run) { if (visible) this._showRun(); return false; }
+    const last = this.lastPullAt();
+    this._run = {
+      visible: false,
+      startedAt: Date.now(),
+      staleSince: last && Date.now() - last > 60 * 60 * 1000 ? last : null, // only worth saying if it's been over an hour
+      newCount: 0,
+      changedCount: 0,
+      failed: false,
+      tick: null,
+      showTimer: null
+    };
+    this.progress = { stage: 'network', t0: null, est: this.pullEstimateMs() };
+    if (visible) this._showRun();
+    else this._run.showTimer = setTimeout(() => this._showRun(), 1500);
+    return true;
+  },
+  _showRun() {
+    const run = this._run;
+    if (!run || run.visible) return;
+    clearTimeout(run.showTimer);
+    run.visible = true;
+    // A visible run replaces any lingering "· 3 new" from the last one.
+    clearTimeout(this._resultTimer);
+    this.result = null;
+    this._emit();
+  },
+  setProgress(p) {
+    if (!this._run) return;
+    this.progress = { ...(this.progress || {}), ...p };
+    if (this._run.visible) this._emit();
+  },
+  isRunVisible() {
+    return !!(this._run && this._run.visible && this.progress);
+  },
+  async endRun() {
+    const run = this._run;
+    if (!run) return;
+    clearTimeout(run.showTimer);
+    clearInterval(run.tick);
+    this._run = null;
+    this.progress = null;
+    await this.refreshStatus();
+    const total = run.newCount + run.changedCount;
+    if (run.visible && !run.failed && total > 0) {
+      this.result = { label: run.newCount > 0 ? `${run.newCount} new` : `${total} updated` };
+      this._emit();
+      clearTimeout(this._resultTimer);
+      this._resultTimer = setTimeout(() => { this.result = null; this._emit(); }, 4000);
+    } else {
+      this._emit();
+    }
   },
 
   // Bootstrap fallback: if this device's local copy of the Sheet URL was ever wiped
@@ -178,22 +279,40 @@ const Sync = {
     const token = await Auth.ensureToken();
     if (!token) return false;
     this._pullInProgress = true;
+    // Joins the run a caller already started (launch, manual refresh, fullSync), or
+    // starts a hidden one of its own that it then has to end.
+    const ownsRun = this.beginRun();
+    const run = this._run;
     let anyChanged = false;
+    let pullOk = false;
     try {
+      // Network phase: one request, no progress events from Google — the pill works
+      // out "Contacting / Downloading ~Ns / Taking longer" from elapsed time against
+      // this device's usual pull time, so it just needs re-drawing a few times a second.
+      const t0 = Date.now();
+      this.setProgress({ stage: 'network', t0, est: this.pullEstimateMs() });
+      run.tick = setInterval(() => { if (this._run === run && run.visible) this._emit(); }, 250);
       const res = await fetch(url + '?token=' + encodeURIComponent(token), { method: 'GET' });
       const data = await res.json();
+      clearInterval(run.tick);
       if (data.error) {
         // Apps Script rejected the request (bad/expired token, not on the allowlist,
         // etc). Previously this silently looked identical to "zero data everywhere" —
         // now it's surfaced explicitly instead of hiding the real reason.
         this.lastPullError = data.error;
         console.warn('Pull sync denied:', data.error);
+        this.notePullFailure(run);
         this._pullInProgress = false;
         await this.refreshStatus();
+        if (ownsRun) await this.endRun();
         return false;
       }
+      this.recordPullTime(Date.now() - t0);
       this.lastPullError = null;
+      let jobIndex = 0;
       for (const job of SYNC_JOBS) {
+        jobIndex++;
+        this.setProgress({ stage: 'updating', done: jobIndex, total: SYNC_JOBS.length });
         const rows = data[job.sheet] || [];
         // One bulk read of everything already local for this store, instead of a
         // separate read per incoming row — this is the main thing that makes a big
@@ -201,6 +320,7 @@ const Sync = {
         const localById = await DB.getAllAsMap(job.store);
         const remoteIds = new Set();
         const toWrite = [];
+        let newHere = 0, changedHere = 0;
         for (const rawJson of rows) {
           let remote;
           try { remote = JSON.parse(rawJson); } catch (e) { continue; }
@@ -216,9 +336,15 @@ const Sync = {
           // refresh is actually worth doing (vs re-rendering the same data repeatedly).
           if (local && JSON.stringify(local) === JSON.stringify(remote)) continue;
           toWrite.push(remote);
+          if (local) changedHere++; else newHere++;
         }
         if (toWrite.length) {
-          try { await DB.putMany(job.store, toWrite); anyChanged = true; } catch (e) { /* store may not exist locally yet, skip */ }
+          try {
+            await DB.putMany(job.store, toWrite);
+            anyChanged = true;
+            run.newCount += newHere; // for the "Synced · 3 new" result
+            run.changedCount += changedHere;
+          } catch (e) { /* store may not exist locally yet, skip */ }
         }
         // The Sheet now removes a row entirely when something's deleted, instead of
         // leaving a "deleted: true" tombstone behind — clean, but it means a device
@@ -256,6 +382,7 @@ const Sync = {
             try {
               for (const id of toRemoveLocally) { await DB.delete(job.store, id); delete streak[id]; }
               anyChanged = true;
+              run.changedCount += toRemoveLocally.length;
             } catch (e) { /* store may not exist locally yet, skip */ }
           }
         }
@@ -284,14 +411,34 @@ const Sync = {
           }
         } catch (e) { /* ignore malformed row */ }
       }
+      pullOk = true;
     } catch (err) {
       console.warn('Pull sync failed:', err.message);
+      this.notePullFailure(run);
     } finally {
+      clearInterval(run.tick);
       this._pullInProgress = false;
+    }
+    if (pullOk) {
+      this.lastPullFailed = false;
+      this.showPullError = false;
+      this._failStreak = 0;
+      this._writeLS(this.LAST_PULL_KEY, String(Date.now()));
     }
     this.hasPulledOnce = true;
     await this.refreshStatus();
+    if (ownsRun) await this.endRun();
     return anyChanged;
+  },
+
+  // A failed pull only turns the pill red when you were watching (launch, manual
+  // refresh, a slow pull) or it has failed twice in a row — a single blip on a quiet
+  // 10-second background poll fixes itself on the next one without alarming anyone.
+  notePullFailure(run) {
+    this.lastPullFailed = true;
+    this._failStreak++;
+    if (run) run.failed = true;
+    if ((run && run.visible) || this._failStreak >= 2) this.showPullError = true;
   },
 
   // Read-only — fetches current row counts per sheet without touching any local data.
@@ -388,10 +535,21 @@ const Sync = {
     this._syncInProgress = true;
     const BATCH_SIZE = 200; // keeps each Apps Script call well within its own execution limits
     try {
+      // Count first, so a visible run can say "Sending 2…" before the pushes start.
+      const pendingByStore = {};
+      let pendingTotal = 0;
       for (const job of SYNC_JOBS) {
         try {
           const items = await DB.getAll(job.store);
-          const pending = items.filter((i) => !i.synced);
+          pendingByStore[job.store] = items.filter((i) => !i.synced);
+          pendingTotal += pendingByStore[job.store].length;
+        } catch (err) { /* store not present locally yet — handled below */ }
+      }
+      if (pendingTotal > 0 && navigator.onLine) this.setProgress({ stage: 'sending', count: pendingTotal });
+      for (const job of SYNC_JOBS) {
+        try {
+          const pending = pendingByStore[job.store];
+          if (!pending) throw new Error('store missing');
           if (!pending.length) continue;
           for (let i = 0; i < pending.length; i += BATCH_SIZE) {
             const chunk = pending.slice(i, i + BATCH_SIZE);
@@ -417,9 +575,19 @@ const Sync = {
   },
 
   // Pull first (catch up on anything from other devices), then push anything pending locally.
-  async fullSync() {
-    const changed = await this.pullAll();
-    await this.retryAllPending();
+  // visible: true for syncs you asked for (manual refresh) — shows progress right away.
+  async fullSync({ visible = false } = {}) {
+    // A pull is already running (e.g. a slow launch sync when the 10-second poll fires):
+    // let it finish rather than pushing alongside it — the next poll pushes anything left.
+    if (this._pullInProgress) { if (visible) this._showRun(); return false; }
+    const ownsRun = this.beginRun({ visible });
+    let changed = false;
+    try {
+      changed = await this.pullAll();
+      await this.retryAllPending();
+    } finally {
+      if (ownsRun) await this.endRun();
+    }
     return changed;
   },
 
@@ -441,7 +609,9 @@ const Sync = {
         console.warn(`Sync status check skipped store "${job.store}" (not present in local DB yet):`, err.message);
       }
     }
+    this.pendingCount = pendingCount;
     if (!navigator.onLine) this.setStatus('pending');
+    else if (this.lastPullFailed && this.showPullError) this.setStatus('error');
     else if (pendingCount > 0) this.setStatus('pending');
     else this.setStatus('synced');
   },
