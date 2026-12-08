@@ -1,5 +1,5 @@
-const CACHE = 'homebase-v41';
-const ASSETS = ['./', './index.html', './styles.css', './storage.js', './auth.js', './sync.js', './garage.js', './builds.js', './noah.js', './debts.js', './notify.js', './import.js', './report-builder.js', './reports.js', './reports.css', './app.js', './search.js', './manifest.json', './icon.svg', './icon-192.png', './icon-512.png'];
+const CACHE = 'homebase-v42';
+const ASSETS = ['./', './index.html', './styles.css', './storage.js', './auth.js', './sync.js', './garage.js', './builds.js', './noah.js', './debts.js', './bills.js', './notify.js', './import.js', './report-builder.js', './reports.js', './reports.css', './app.js', './search.js', './manifest.json', './icon.svg', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)));

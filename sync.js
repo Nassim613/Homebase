@@ -33,7 +33,8 @@ const SYNC_JOBS = [
   { store: 'noahVisits', sheet: 'NoahVisits', strip: ['photos'] },
   { store: 'noahVisitTypes', sheet: 'NoahVisitTypes', strip: [] },
   { store: 'debts', sheet: 'Debts', strip: [] },
-  { store: 'debtActivity', sheet: 'DebtActivity', strip: [] }
+  { store: 'debtActivity', sheet: 'DebtActivity', strip: [] },
+  { store: 'bills', sheet: 'Bills', strip: [] }
 ];
 
 const Sync = {
@@ -645,7 +646,7 @@ const Sync = {
   // typing — never auto-refresh these, no matter how new the incoming data is.
   // (Builds' expense select mode lives on 'subBuildDetail' and keeps its selection in
   // memory across re-renders, so a background refresh redraws it without losing picks.)
-  FORM_VIEWS: ['add', 'addCost', 'addIssue', 'addVehicle', 'addWeight', 'categoryForm', 'projectForm', 'storeForm', 'sellVehicle', 'addBuild', 'addSubBuild', 'addBuildExpense', 'contractorForm', 'addNoahIssue', 'addNoahGrowth', 'addNoahMilestone', 'addJazzUpdate', 'addNoahUpdate', 'addNoahVisit', 'addDebt', 'debtMove', 'debtOffer', 'debtRates'],
+  FORM_VIEWS: ['add', 'addCost', 'addIssue', 'addVehicle', 'addWeight', 'categoryForm', 'projectForm', 'storeForm', 'sellVehicle', 'addBuild', 'addSubBuild', 'addBuildExpense', 'contractorForm', 'addNoahIssue', 'addNoahGrowth', 'addNoahMilestone', 'addJazzUpdate', 'addNoahUpdate', 'addNoahVisit', 'addDebt', 'debtMove', 'debtOffer', 'debtRates', 'billForm', 'billSuggest'],
 
   startPolling() {
     window.addEventListener('online', () => this.fullSync());

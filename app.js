@@ -63,7 +63,7 @@ async function getActiveGarageCosts() { return (await DB.getAll('garageCosts')).
 function renderHeader() {
   const now = new Date();
   document.getElementById('dateLine').textContent = now.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
-  const titles = { finance: 'Finances', debts: 'Debts', noah: 'Noah', jazz: 'Jazz', weight: 'Weight', garage: 'Garage', builds: 'Builds', more: 'Settings' };
+  const titles = { finance: 'Finances', debts: 'Debts', bills: 'Bills', noah: 'Noah', jazz: 'Jazz', weight: 'Weight', garage: 'Garage', builds: 'Builds', more: 'Settings' };
   // Documents and Passwords live inside the Settings tab but are their own places
   const moreTitles = { docFolders: 'Documents', docFolderView: 'Documents', docFolderForm: 'Documents', passwords: 'Passwords', passwordForm: 'Passwords' };
   const title = currentTab === 'more' && typeof moreView !== 'undefined' && moreTitles[moreView] ? moreTitles[moreView] : titles[currentTab];
@@ -209,7 +209,7 @@ function goTab(tab, view, mv) {
 
 // Anything reachable only through the More sheet keeps More lit while you're in it,
 // so the bar still tells you where you are.
-const MORE_SHEET_TABS = ['debts', 'garage', 'builds', 'more'];
+const MORE_SHEET_TABS = ['debts', 'bills', 'garage', 'builds', 'more'];
 function syncNavActive() {
   document.querySelectorAll('nav.tabs button').forEach((b) => {
     if (b.id === 'moreSheetBtn') { b.classList.toggle('active', MORE_SHEET_TABS.includes(currentTab)); return; }
@@ -231,6 +231,7 @@ function openMoreSheet() {
     <p class="more-label">Money</p>
     <div class="more-grid">
       ${tile('Debts', 'ti-credit-card', "goTab('debts')")}
+      ${tile('Bills', 'ti-file-invoice', "goTab('bills')")}
     </div>
     <p class="more-label">Home and car</p>
     <div class="more-grid">
@@ -259,6 +260,7 @@ $fab.addEventListener('click', () => {
   else if (currentTab === 'weight' && currentView === 'main') { currentView = 'addWeight'; route(); }
   else if (currentTab === 'garage' && currentView === 'main') { currentView = 'addVehicle'; route(); }
   else if (currentTab === 'debts' && currentView === 'main') { goAddDebt(); }
+  else if (currentTab === 'bills' && (currentView === 'main' || currentView === 'billsYear')) { goAddBill(); }
 });
 
 // ---------- Router ----------
@@ -325,7 +327,8 @@ const DIALOG_VIEWS = {
   weight: { addWeight: 'main' },
   garage: { addVehicle: 'main', addCost: 'vehicleDetail', sellVehicle: 'vehicleDetail' },
   builds: { addBuild: 'main', addSubBuild: 'buildDetail', addBuildExpense: 'subBuildDetail', contractorForm: 'subBuildDetail' },
-  debts: { addDebt: 'main', debtMove: 'main', debtOffer: 'main', debtRates: 'main' }
+  debts: { addDebt: 'main', debtMove: 'main', debtOffer: 'main', debtRates: 'main' },
+  bills: { billForm: 'main' }
 };
 // Settings has its own sub-screens (moreView) rather than views.
 const MORE_DIALOG_VIEWS = { passwordForm: 'passwords', docFolderForm: 'docFolders', buildCategoryForm: 'buildCategories' };
@@ -493,7 +496,7 @@ function openDetail() {
 }
 
 // Desktop sidebar button — the floating + button's job, labelled for the section.
-const HEADER_ADD_LABELS = { finance: 'Add entry', debts: 'Add debt', jazz: 'Add issue', noah: 'Add', weight: 'Log weight', garage: 'Add vehicle' };
+const HEADER_ADD_LABELS = { finance: 'Add entry', debts: 'Add debt', bills: 'Add bill', jazz: 'Add issue', noah: 'Add', weight: 'Log weight', garage: 'Add vehicle' };
 function syncHeaderAdd(view) {
   const btn = document.getElementById('headerAddBtn');
   if (!btn) return;
@@ -607,6 +610,14 @@ async function routeView() {
     if (currentView === 'debtOffer') return renderDebtOffer();
     if (currentView === 'debtRates') return renderDebtRates();
     currentView = 'main'; return renderDebtsMain();
+  } else if (currentTab === 'bills') {
+    $fab.style.display = currentView === 'main' || currentView === 'billsYear' ? 'flex' : 'none';
+    if (currentView === 'main') return renderBillsMain();
+    if (currentView === 'billsYear') return renderBillsYear();
+    if (currentView === 'billDetail') return renderBillDetail();
+    if (currentView === 'billForm') return renderBillForm();
+    if (currentView === 'billSuggest') return renderBillSuggest();
+    currentView = 'main'; return renderBillsMain();
   } else if (currentTab === 'more') {
     $fab.style.display = 'none';
     return renderMoreView();
@@ -2201,6 +2212,9 @@ async function renderEntryDetail() {
   const project = entry.projectId ? projects.find((p) => p.id === entry.projectId) : null;
   const debt = entry.debtId ? await DB.get('debts', entry.debtId) : null;
   const debtLabel = entry.debtId ? (debt ? debt.name + (debt.last4 ? ' ••' + debt.last4 : '') : (entry.debtName || 'Deleted debt')) : '';
+  // The bill this entry counts toward (chip that opens it), or a way to start one.
+  const billLink = typeof billForEntry === 'function' ? await billForEntry(entry) : null;
+  const canTrackBill = !billLink && entry.type === 'expense' && typeof trackEntryAsBill === 'function';
   const isRefund = entry.type === 'expense' && entry.amount < 0;
   const isNeg = entry.type === 'expense' && !isRefund;
   const valClass = entry.type === 'transfer' ? '' : (isNeg ? 'neg' : 'pos');
@@ -2233,6 +2247,7 @@ async function renderEntryDetail() {
         <div class="pd-chips">
           ${cat.name ? `<span class="pd-chip" style="background:${color}22;color:${color}"><i class="ti ${cat.icon || 'ti-tag'}"></i> ${esc(cat.name)}</span>` : ''}
           ${entry.recurringId ? `<span class="pd-chip pd-chip-plain"><i class="ti ti-repeat"></i> Recurring</span>` : ''}
+          ${billLink ? `<button type="button" class="pd-chip pd-chip-bill" onclick="openBill('${billLink.id}')"><i class="ti ti-file-invoice"></i> ${esc(billLink.name)} bill <i class="ti ti-chevron-right"></i></button>` : ''}
         </div>
         <div class="pd-store">
           <span class="pd-logo">${logo ? `<img src="${logo}" alt="">` : `<i class="ti ${cat.icon || 'ti-building-store'}"></i>`}</span>
@@ -2254,6 +2269,7 @@ async function renderEntryDetail() {
           <button class="btn" onclick="duplicateEntry()"><i class="ti ti-copy"></i> Duplicate</button>
           <button class="btn pd-delete" onclick="deleteEntry()" aria-label="Delete entry" title="Delete"><i class="ti ti-trash"></i></button>
         </div>
+        ${canTrackBill ? `<button class="btn" style="margin-top:8px;font-size:13px" onclick="trackEntryAsBill('${entry.id}')"><i class="ti ti-file-invoice"></i> Track as a bill</button>` : ''}
         <p class="pd-sync ${entry.synced ? 'ok' : 'pending'}"><i class="ti ${entry.synced ? 'ti-check' : 'ti-clock'}"></i> ${entry.synced ? 'Synced' : 'Waiting to sync'}</p>
       </div>
     `;
@@ -2287,12 +2303,14 @@ async function renderEntryDetail() {
       ${entry.carName && !car ? `<div class="list-row" style="cursor:default"><span style="color:var(--ink-soft);font-size:12px">Cars</span><span style="font-size:12px">${esc(entry.carName)}</span></div>` : ''}
       ${project ? `<div class="list-row" style="cursor:default"><span style="color:var(--ink-soft);font-size:12px">Project</span><span style="font-size:12px">${esc(project.name)}</span></div>` : ''}
       ${debtLabel ? `<div class="list-row" ${debt ? `onclick="closeModal();debtCurrentId='${entry.debtId}';goTab('debts','debtDetail')"` : 'style="cursor:default"'}><span style="color:var(--ink-soft);font-size:12px">Debt</span><span style="font-size:12px">${esc(debtLabel)}${debt ? ' <i class="ti ti-chevron-right"></i>' : ''}</span></div>` : ''}
+      ${billLink ? `<div class="list-row" onclick="openBill('${billLink.id}')"><span style="color:var(--ink-soft);font-size:12px">Bill</span><span class="pd-chip pd-chip-bill" style="font-size:12px"><i class="ti ti-file-invoice"></i> ${esc(billLink.name)} bill <i class="ti ti-chevron-right"></i></span></div>` : ''}
       <div class="list-row" style="cursor:default"><span style="color:var(--ink-soft);font-size:12px">Synced</span><span style="font-size:12px">${entry.synced ? 'Yes' : 'Pending'}</span></div>
     </div>
     ${renderLinkPreview(entry.receiptLink, 'Receipt')}
 
     <button class="btn" style="margin-bottom:10px" onclick="editEntry()"><i class="ti ti-edit"></i> Edit</button>
     <button class="btn" style="margin-bottom:10px" onclick="duplicateEntry()"><i class="ti ti-copy"></i> Duplicate</button>
+    ${canTrackBill ? `<button class="btn" style="margin-bottom:10px" onclick="trackEntryAsBill('${entry.id}')"><i class="ti ti-file-invoice"></i> Track as a bill</button>` : ''}
     <button class="btn" style="background:var(--red-soft);color:var(--red);border-color:var(--red);margin-bottom:10px" onclick="deleteEntry()"><i class="ti ti-trash"></i> Delete</button>
     <button class="btn" onclick="if(modalBackStack){modalBackStack();}else{closeModal();}">${modalBackStack ? 'Back' : 'Close'}</button>
   `;

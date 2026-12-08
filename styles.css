@@ -281,6 +281,92 @@ kbd { font-family: inherit; font-size: 11px; color: var(--ink-soft); border: 1px
 .debt-rate-edit input { padding: 8px 9px; font-size: 14px; min-width: 0; }
 .debt-rate-edit label { font-size: 12px; display: flex; align-items: center; gap: 4px; white-space: nowrap; }
 .debt-rate-edit label input { width: auto; }
+
+/* ===== Bills ===== */
+.bill-toggle { margin-bottom: 10px; }
+.bill-monthnav { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; font-family: 'Fraunces', serif; font-size: 18px; font-weight: 600; min-height: 44px; }
+.bill-monthnav:has(> span:only-child) { justify-content: center; }
+.bill-monthnav .btn { width: 44px; height: 44px; padding: 0; flex: 0 0 44px; }
+.bill-progress { height: 10px; border-radius: 999px; background: var(--line); overflow: hidden; margin: 12px 0; }
+.bill-progress > div { height: 100%; background: var(--sage); }
+.bill-stat-paid { background: var(--sage-soft) !important; }
+.bill-stat-paid .label, .bill-stat-paid .value { color: #0F5A46; }
+.bill-timeline { position: relative; height: 46px; }
+.bill-track { position: absolute; left: 0; right: 0; top: 20px; height: 4px; border-radius: 4px; background: var(--line); }
+.bill-track.done { right: auto; background: var(--sage); }
+.bill-today { position: absolute; top: 8px; width: 2px; height: 28px; background: var(--ink); transform: translateX(-1px); }
+.bill-today-label { position: absolute; top: -6px; transform: translateX(-50%); font-size: 10px; font-weight: 600; }
+.bill-dot { position: absolute; top: 16px; width: 12px; height: 12px; border-radius: 50%; transform: translateX(-6px); box-sizing: border-box; border: 2px solid var(--surface-raised); }
+.bill-dot.paid { background: var(--sage); }
+.bill-dot.soon { background: var(--gold); }
+.bill-dot.coming { background: var(--surface-raised); border-color: var(--ink); }
+.bill-dot.missing { background: var(--red-soft); border-color: var(--red); }
+.bill-scale { display: flex; justify-content: space-between; font-size: 10px; color: var(--ink-soft); margin-top: 2px; }
+.bill-legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 11px; color: var(--ink-soft); margin-top: 10px; }
+.bill-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.bill-dot-key { display: inline-block; width: 8px; height: 8px; border-radius: 50%; box-sizing: border-box; }
+.bill-dot-key.paid { background: var(--sage); }
+.bill-dot-key.soon { background: var(--gold); }
+.bill-dot-key.coming { border: 2px solid var(--ink); }
+.bill-group { font-size: 12px; font-weight: 600; color: var(--ink-soft); letter-spacing: 0.04em; text-transform: uppercase; margin: 16px 0 6px; }
+.bill-list { padding: 2px 14px; }
+.bill-row { display: flex; align-items: center; gap: 12px; padding: 11px 0; border-bottom: 1px solid var(--line); cursor: pointer; }
+.bill-row:last-child { border-bottom: none; }
+.bill-row.off { opacity: 0.6; }
+.bill-icon { width: 36px; height: 36px; border-radius: 10px; background: var(--surface); display: flex; align-items: center; justify-content: center; flex-shrink: 0; color: var(--ink-soft); font-size: 18px; }
+.bill-icon.done { background: var(--sage-soft); color: #0F5A46; }
+.bill-main { flex: 1; min-width: 0; }
+.bill-name { display: block; font-size: 14px; font-weight: 600; margin: 0; overflow-wrap: anywhere; }
+.bill-sub { display: block; font-size: 12px; color: var(--ink-soft); margin: 2px 0 0; }
+.bill-right { text-align: right; flex-shrink: 0; }
+.bill-amt { display: block; font-size: 14px; font-weight: 600; white-space: nowrap; }
+.bill-amt.muted { color: var(--ink-soft); font-weight: 400; }
+.bill-pill { display: inline-block; font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--line); color: var(--ink-soft); white-space: nowrap; margin-top: 3px; }
+.bill-pill.paid { background: var(--sage-soft); color: #0F5A46; }
+.bill-pill.soon { background: var(--gold-soft); color: #6B4A12; }
+.bill-pill.missing { background: var(--red-soft); color: var(--red); }
+.bill-yearly { display: flex; align-items: center; gap: 12px; justify-content: space-between; cursor: pointer; padding: 12px 14px; }
+.bill-link, .bill-linkbtn { font-size: 13px; font-weight: 600; color: #2F5A8A; white-space: nowrap; }
+.bill-linkbtn { border: none; background: none; padding: 6px 0; min-height: 32px; cursor: pointer; }
+.bill-when { width: 44px; text-align: center; flex-shrink: 0; }
+.bill-when span { display: block; font-size: 11px; color: var(--ink-soft); }
+.bill-when b { display: block; font-size: 17px; }
+.bill-bars { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 4px; align-items: end; height: 104px; }
+.bill-bar { display: flex; flex-direction: column; gap: 2px; justify-content: flex-end; height: 100%; }
+.bill-bar .r { border-radius: 4px; background: var(--line); }
+.bill-bar .y { border-radius: 4px; background: var(--gold); }
+.bill-bars-labels { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 4px; margin-top: 6px; font-size: 10px; color: var(--ink-soft); text-align: center; }
+.bill-bars-labels .has-y { font-weight: 600; color: #8A6412; }
+.bill-sq { display: inline-block; width: 10px; height: 10px; border-radius: 3px; }
+.bill-sq.y { background: var(--gold); }
+.bill-sq.r { background: var(--line); }
+.bill-detail-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+.bill-detail-top .label { font-size: 12px; color: var(--ink-soft); margin: 0 0 3px; }
+.bill-detail-top .big { font-family: 'Fraunces', serif; font-size: 28px; font-weight: 600; margin: 0; }
+.bill-dbars { display: flex; gap: 8px; align-items: flex-end; margin-top: 14px; }
+.bill-dbars .bill-dbar { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; }
+.bill-dbar span { font-size: 10px; color: var(--ink-soft); white-space: nowrap; }
+.bill-dbar div { width: 100%; border-radius: 6px 6px 2px 2px; background: var(--gold-soft); }
+.bill-dbar div.hi { background: var(--gold); }
+.bill-dbar em { font-style: normal; font-size: 10px; color: var(--ink-soft); }
+.bill-rule-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--ink-soft); margin-bottom: 6px; }
+.bill-rule { border: 1px solid var(--line); border-radius: 12px; font-size: 14px; }
+.bill-rule-row { display: flex; justify-content: space-between; gap: 10px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+.bill-rule-row:last-child { border-bottom: none; }
+.bill-rule-row span:first-child { color: var(--ink-soft); }
+.bill-rule-row span:last-child { text-align: right; font-weight: 600; }
+.bill-past { display: flex; justify-content: space-between; padding: 11px 0; border-bottom: 1px solid var(--line); font-size: 14px; cursor: pointer; }
+.bill-past.multi { display: block; cursor: default; }
+.bill-past:last-child { border-bottom: none; }
+.bill-past-head { display: flex; justify-content: space-between; }
+.bill-past-sub { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--ink-soft); padding: 4px 0 0 12px; cursor: pointer; }
+.bill-banner { background: var(--gold-soft); border-radius: 14px; padding: 12px 14px; font-size: 13px; line-height: 1.45; color: #4A3510; margin-bottom: 6px; }
+.bill-check input[type=checkbox] { width: 22px; height: 22px; flex-shrink: 0; accent-color: var(--ink); margin: 0; }
+.bill-preview { font-size: 13px; line-height: 1.45; border-radius: 12px; padding: 10px 12px; margin: 10px 0 14px; background: var(--surface-raised); border: 1px solid var(--line); color: var(--ink-soft); }
+.bill-preview:empty { display: none; }
+.bill-preview.ok { background: var(--sage-soft); border-color: var(--sage-soft); color: #0F3F32; }
+.bill-preview.warn { background: var(--gold-soft); border-color: var(--gold-soft); color: #6B4A12; }
+.pd-chip-bill { background: var(--gold-soft); color: #6B4A12; border: 1px solid var(--gold); cursor: pointer; font-family: inherit; }
 .debt-rate-edit .btn { padding: 0; height: 36px; }
 .debt-offer-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--line); }
 .debt-offer-row:last-child { border-bottom: none; }

@@ -1,7 +1,7 @@
 // ---------- IndexedDB wrapper ----------
 const DB_NAME = 'homebase';
-const DB_VERSION = 10; // 7 added Noah's stores, 8 adds notifyDevices, 9 adds Noah's visits, 10 adds Debts
-const STORES = ['entries', 'categories', 'payees', 'cars', 'projects', 'recurring', 'settings', 'weightEntries', 'jazzIssues', 'issueTypes', 'vetClinics', 'vehicles', 'garageCosts', 'expenseTypes', 'repairTypes', 'garagePlaces', 'passwords', 'docFolders', 'builds', 'subBuilds', 'buildExpenses', 'buildCategories', 'noahIssues', 'noahGrowth', 'noahMilestones', 'noahIssueTypes', 'noahClinics', 'notifyDevices', 'noahVisits', 'noahVisitTypes', 'debts', 'debtActivity'];
+const DB_VERSION = 11; // 7 added Noah's stores, 8 adds notifyDevices, 9 adds Noah's visits, 10 adds Debts, 11 adds Bills
+const STORES = ['entries', 'categories', 'payees', 'cars', 'projects', 'recurring', 'settings', 'weightEntries', 'jazzIssues', 'issueTypes', 'vetClinics', 'vehicles', 'garageCosts', 'expenseTypes', 'repairTypes', 'garagePlaces', 'passwords', 'docFolders', 'builds', 'subBuilds', 'buildExpenses', 'buildCategories', 'noahIssues', 'noahGrowth', 'noahMilestones', 'noahIssueTypes', 'noahClinics', 'notifyDevices', 'noahVisits', 'noahVisitTypes', 'debts', 'debtActivity', 'bills'];
 
 let dbPromise = null;
 
