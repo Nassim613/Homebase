@@ -595,3 +595,9 @@ body.dialog-open { overflow: hidden; }
 .mv-bottom { display: flex; justify-content: center; padding: 10px 14px 14px; }
 .mv-drive { font-size: 13px; color: #E8E4EF; border: 1px solid #4A4555; border-radius: 999px; padding: 7px 16px; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; }
 body.mv-open { overflow: hidden; }
+.bill-extra { border-top: 1px dashed var(--line); padding-top: 10px; margin-bottom: 12px; }
+.bill-range { display: flex; align-items: center; gap: 8px; }
+.bill-range input { flex: 1; min-width: 0; }
+.bill-range span { font-size: 13px; color: var(--ink-soft); }
+.bill-leftout { display: block; width: 100%; text-align: left; background: var(--gold-soft); border: none; border-radius: 12px; padding: 12px 14px; font-size: 13px; line-height: 1.45; color: #4A3510; margin: -4px 0 14px; cursor: pointer; font-family: inherit; }
+.bill-leftout span { font-weight: 600; color: #2F5A8A; }

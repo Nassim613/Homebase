@@ -56,7 +56,9 @@ function billNiceName(s) {
   const t = String(s || '').trim();
   if (!t || t !== t.toUpperCase()) return t;
   const small = new Set(['of', 'and', 'the', 'de', 'du', 'la', 'for']);
-  return t.toLowerCase().replace(/(^|[\s\-\/(&+])([a-z][a-z']*)/g, (m, p, w) => p + (p && small.has(w) ? w : w[0].toUpperCase() + w.slice(1)));
+  // Short words with no vowels are initials (TD, RBC, BMW) and stay in capitals.
+  return t.toLowerCase().replace(/(^|[\s\-\/(&+])([a-z][a-z']*)/g, (m, p, w) =>
+    p + (w.length <= 4 && !/[aeiouy]/.test(w) ? w.toUpperCase() : (p && small.has(w) ? w : w[0].toUpperCase() + w.slice(1))));
 }
 
 // The car tag an entry carries, as one comparable string: a single car's id, or a
@@ -65,17 +67,47 @@ function billEntryCarKey(e) {
   if (e && Array.isArray(e.carSplit) && e.carSplit.length) return e.carSplit.map((s) => s.carId).filter(Boolean).sort().join(',');
   return (e && e.carId) || '';
 }
-function billCriteriaCount(b) { return (b.categoryId ? 1 : 0) + (b.storeId ? 1 : 0) + (b.carKey ? 1 : 0); }
+// What a rule can match on. Category, store, car and description each pin a bill to
+// its own entries; an amount range only narrows one of those down (an amount range on
+// its own would catch every expense in that range), so it adds to specificity but
+// doesn't count as a criterion by itself.
+function billCriteriaCount(b) { return (b.categoryId ? 1 : 0) + (b.storeId ? 1 : 0) + (b.carKey ? 1 : 0) + (b.descContains && String(b.descContains).trim() ? 1 : 0); }
+function billHasAmountRange(b) { return b.amountMin != null && b.amountMin !== '' || b.amountMax != null && b.amountMax !== ''; }
+function billSpecificity(b) { return billCriteriaCount(b) + (billHasAmountRange(b) ? 1 : 0); }
+// carKey '-' means "no car": entries with no car tag at all (house insurance from the
+// same company as the car insurance).
+function billCarMatches(carKey, e) {
+  if (!carKey) return true;
+  if (carKey === '-') return billEntryCarKey(e) === '';
+  return billEntryCarKey(e) === carKey;
+}
+function billAmountInRange(b, e) {
+  const a = Number(e.amount) || 0;
+  if (b.amountMin != null && b.amountMin !== '' && a < Number(b.amountMin)) return false;
+  if (b.amountMax != null && b.amountMax !== '' && a > Number(b.amountMax)) return false;
+  return true;
+}
 
 // Only real spending counts: expenses (a refund is a negative expense, which lowers
 // that month's bill). Income and transfers never do.
+// A bill from a recurring entry always counts the entries that recurring entry
+// creates; if its rule also has criteria (added in Edit), it counts past entries that
+// match them too — that's how payments logged by hand before the recurring entry
+// existed get pulled in.
 function billMatches(bill, e) {
   if (!e || e.deleted || e.type !== 'expense') return false;
-  if (bill.recurringId) return e.recurringId === bill.recurringId;
+  if (bill.recurringId && e.recurringId === bill.recurringId) return true;
+  return billRuleMatches(bill, e);
+}
+function billRuleMatches(bill, e) {
+  if (!e || e.deleted || e.type !== 'expense') return false;
   if (!billCriteriaCount(bill)) return false;
   if (bill.categoryId && e.categoryId !== bill.categoryId) return false;
   if (bill.storeId && e.storeId !== bill.storeId) return false;
-  if (bill.carKey && billEntryCarKey(e) !== bill.carKey) return false;
+  if (!billCarMatches(bill.carKey, e)) return false;
+  if (!billAmountInRange(bill, e)) return false;
+  const want = String(bill.descContains || '').trim().toLowerCase();
+  if (want && !String(e.description || '').toLowerCase().includes(want)) return false;
   return true;
 }
 
@@ -101,12 +133,18 @@ function billVirtualFromRecurring(rules, explicitBills, ignoreRecs) {
   (rules || []).forEach((rule) => {
     const freq = billFreqForRecurring(rule);
     if (!freq || hidden.has(rule.id)) return;
-    const pseudo = { type: 'expense', categoryId: rule.categoryId, storeId: rule.storeId, carId: rule.carId, carSplit: rule.carSplit };
-    if (explicitBills.some((b) => billMatches(b, pseudo))) return;
+    if (explicitBills.some((b) => b.recurringId === rule.id)) return; // edited in Bills: the saved record stands in for it
+    const pseudo = { type: 'expense', categoryId: rule.categoryId, storeId: rule.storeId, carId: rule.carId, carSplit: rule.carSplit, amount: rule.amount, description: rule.description };
+    if (explicitBills.some((b) => !b.recurringId && billRuleMatches(b, pseudo))) return;
     out.push({
       id: 'rec-' + rule.id, virtual: true, recurringId: rule.id,
       name: billNiceName(rule.description || rule.storeName || rule.categoryName || 'Recurring bill'),
-      categoryId: rule.categoryId || null, storeId: rule.storeId || null, carKey: '',
+      // With a store, it also counts past payments to that store in that category with
+      // the same car tag — the ones logged by hand before the recurring entry existed.
+      // Without one it only counts what it creates (a category alone is too broad).
+      categoryId: rule.storeId ? (rule.categoryId || null) : null,
+      storeId: rule.storeId || null,
+      carKey: rule.storeId ? (billEntryCarKey(rule) || '-') : '',
       frequency: freq,
       fixedDay: rule.repeatType === 'monthly' && rule.day ? Number(rule.day) : null,
       fixedAmount: Number(rule.amount) || null,
@@ -120,7 +158,7 @@ function billVirtualFromRecurring(rules, explicitBills, ignoreRecs) {
 // exact), then the most specific saved rules (store + car before store alone).
 function billAssign(bills, entries) {
   const order = bills.slice().sort((a, b) =>
-    ((b.recurringId ? 10 : 0) + billCriteriaCount(b)) - ((a.recurringId ? 10 : 0) + billCriteriaCount(a))
+    ((b.recurringId ? 10 : 0) + billSpecificity(b)) - ((a.recurringId ? 10 : 0) + billSpecificity(a))
     || String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
   const byBill = new Map(bills.map((b) => [b.id, []]));
   const entryToBill = new Map();
@@ -264,6 +302,46 @@ function billClassifyGroup(monthsMap, todayKey) {
   return null;
 }
 
+// Splits one store's entries by amount when they fall into clearly separate groups —
+// your Google plan at ~$30.50 and your dad's at ~$3.15 — breaking wherever the next
+// amount is more than double the one before it.
+function billAmountClusters(entries) {
+  const pos = entries.filter((e) => Number(e.amount) > 0).sort((a, b) => Number(a.amount) - Number(b.amount));
+  const clusters = [];
+  let cur = [];
+  pos.forEach((e) => {
+    const a = Number(e.amount);
+    const prev = cur.length ? Number(cur[cur.length - 1].amount) : null;
+    if (prev != null && a > prev * 2 && a - prev > 2) { clusters.push(cur); cur = []; }
+    cur.push(e);
+  });
+  if (cur.length) clusters.push(cur);
+  return clusters.filter((c) => c.length >= 2);
+}
+// A round number between two amount groups, used as the edge of each one's range.
+function billNiceBoundary(lo, hi) {
+  const g = Math.sqrt(lo * hi);
+  const step = g < 20 ? 1 : g < 100 ? 5 : g < 1000 ? 10 : 50;
+  const r = Math.round(g / step) * step;
+  return r > lo && r < hi ? r : Math.round(g * 100) / 100;
+}
+// Amount ranges for a set of clusters (sorted low to high): each one runs up to the
+// boundary with the next, so together they cover everything with no overlap.
+function billClusterRanges(clusters) {
+  return clusters.map((c, i) => {
+    const lo = i > 0 ? billNiceBoundary(Number(clusters[i - 1][clusters[i - 1].length - 1].amount), Number(c[0].amount)) : null;
+    const hi = i < clusters.length - 1 ? billNiceBoundary(Number(c[c.length - 1].amount), Number(clusters[i + 1][0].amount)) : null;
+    return { amountMin: lo, amountMax: hi != null ? Math.round((hi - 0.01) * 100) / 100 : null };
+  });
+}
+function billRangeText(r) {
+  const m = (n) => '$' + (Number.isInteger(n) ? n : Number(n).toFixed(2));
+  if (r.amountMin != null && r.amountMax != null) return m(r.amountMin) + '–' + m(Math.round(r.amountMax + 0.01));
+  if (r.amountMax != null) return 'under ' + m(Math.round(r.amountMax + 0.01));
+  if (r.amountMin != null) return m(r.amountMin) + ' and up';
+  return '';
+}
+
 // entries: all Finance entries. taken: Set of entry ids already counted toward a bill.
 // lookups: { cats, payees, cars } as id -> record maps.
 function billDetectSuggestions(entries, taken, lookups, today) {
@@ -285,10 +363,15 @@ function billDetectSuggestions(entries, taken, lookups, today) {
 
   const carLabel = (carKey) => carKey ? carKey.split(',').map((id) => (lookups.cars.get(id) || {}).name || 'Car').join(' + ') : '';
   const out = { monthly: [], every2: [], yearly: [], notBill: [] };
-  groups.forEach((g) => {
-    const months = billMonthTotals(g.entries);
-    const kind = billClassifyGroup(months, todayKey);
-    if (!kind) return;
+  // A store's untagged payments get "No car" when the same store also has car-tagged
+  // ones (TD house insurance next to TD car insurance), so the two don't overlap.
+  const prefixesWithCars = new Set();
+  (entries || []).forEach((e) => {
+    if (e && !e.deleted && e.type === 'expense' && billEntryCarKey(e)) prefixesWithCars.add(e.storeId ? 's:' + e.storeId : 'c:' + (e.categoryId || ''));
+  });
+  const pushOne = (g, entries, kind, range) => {
+    const months = billMonthTotals(entries);
+    const ruleCarKey = g.carKey || (prefixesWithCars.has(g.key.split('|')[0]) ? '-' : '');
     // The category this group mostly sits in, for its icon and its subline.
     let topCat = null, topN = 0;
     g.catIds.forEach((nn, id) => { if (nn > topN) { topN = nn; topCat = id; } });
@@ -297,12 +380,15 @@ function billDetectSuggestions(entries, taken, lookups, today) {
     const cars = carLabel(g.carKey);
     const base = store ? billNiceName(store.name || 'Store') : billNiceName(cat.name || 'Bill');
     const bill = { frequency: kind === 'notBill' ? 'monthly' : kind, fixedDay: null, fixedAmount: null, dueMonth: null };
-    const stats = billStats(bill, g.entries);
+    const stats = billStats(bill, entries);
     const keys = Array.from(months.keys()).sort();
+    const amtLabel = range ? ' · ~' + (stats.avg >= 100 ? '$' + Math.round(stats.avg) : '$' + billMedian(entries.map((e) => Number(e.amount))).toFixed(2)) : '';
     out[kind].push({
-      key: g.key,
-      name: cars ? base + ' · ' + cars : base,
-      storeId: g.storeId, categoryId: g.categoryId, carKey: g.carKey,
+      key: g.key + (range ? '|' + range.amountMin + '-' + range.amountMax : ''),
+      name: (cars ? base + ' · ' + cars : base) + amtLabel,
+      storeId: g.storeId, categoryId: g.categoryId, carKey: ruleCarKey,
+      amountMin: range ? range.amountMin : null, amountMax: range ? range.amountMax : null,
+      rangeText: range ? billRangeText(range) : '',
       frequency: bill.frequency,
       icon: cat.icon || null,
       catName: billNiceName(cat.name || ''),
@@ -310,16 +396,65 @@ function billDetectSuggestions(entries, taken, lookups, today) {
       carsLabel: cars,
       expected: stats.expected, dayLo: stats.dayLo, dayHi: stats.dayHi,
       lastKey: keys[keys.length - 1],
-      count: g.entries.length, monthsSeen: keys.length,
-      perMonth: g.entries.length / keys.length,
+      count: entries.length, monthsSeen: keys.length,
+      perMonth: entries.length / keys.length,
       ticked: kind !== 'notBill' && !/mortgage/i.test(cat.name || '')
     });
+  };
+  groups.forEach((g) => {
+    const kind = billClassifyGroup(billMonthTotals(g.entries), todayKey);
+    if (kind && kind !== 'notBill') return pushOne(g, g.entries, kind, null);
+    // Not one clean bill: maybe two (or more) bills from the same store at different
+    // amounts. Each amount group that repeats on its own becomes its own suggestion.
+    const clusters = billAmountClusters(g.entries);
+    if (clusters.length >= 2) {
+      const ranges = billClusterRanges(clusters);
+      const regular = clusters.map((c, i) => ({ c, r: ranges[i], k: billClassifyGroup(billMonthTotals(c), todayKey) })).filter((x) => x.k && x.k !== 'notBill');
+      if (regular.length) { regular.forEach((x) => pushOne(g, x.c, x.k, x.r)); return; }
+    }
+    if (kind === 'notBill') pushOne(g, g.entries, kind, null);
   });
   const byAmount = (a, b) => (b.expected || 0) - (a.expected || 0);
   out.monthly.sort((a, b) => (a.dayLo || 99) - (b.dayLo || 99));
   out.every2.sort(byAmount);
   out.yearly.sort((a, b) => (a.lastKey < b.lastKey ? -1 : 1));
   out.notBill = out.notBill.sort((a, b) => b.monthsSeen - a.monthsSeen).slice(0, 3);
+  return out;
+}
+
+// Bills you already track that are really two bills in one — the same store at two
+// different amounts, each coming back on its own (your Google plan and your dad's).
+// Each extra amount group is offered as a new bill; ticking it also narrows the
+// existing bill to its own amount range. Nothing is deleted.
+function billDetectSplits(bills, byBill, today) {
+  const todayKey = billMonthOf(today);
+  const since = billAddMonthsKey(todayKey, -24) + '-01';
+  const out = [];
+  bills.forEach((b) => {
+    if (b.virtual || billHasAmountRange(b) || (b.descContains && String(b.descContains).trim())) return;
+    const entries = (byBill.get(b.id) || []).filter((e) => e.date >= since && !(b.recurringId && e.recurringId === b.recurringId));
+    const clusters = billAmountClusters(entries);
+    if (clusters.length < 2) return;
+    const ranges = billClusterRanges(clusters);
+    const regular = clusters.map((c, i) => ({ c, r: ranges[i], k: billClassifyGroup(billMonthTotals(c), todayKey) })).filter((x) => x.k && x.k !== 'notBill');
+    if (regular.length < 2) return;
+    // The amount group with the most money in it stays on the existing bill.
+    const sum = (c) => c.reduce((t, e) => t + Number(e.amount), 0);
+    const keep = regular.slice().sort((x, y) => sum(y.c) - sum(x.c))[0];
+    regular.filter((x) => x !== keep).forEach((x) => {
+      const stats = billStats({ frequency: x.k }, x.c);
+      const med = billMedian(x.c.map((e) => Number(e.amount)));
+      out.push({
+        key: 'split|' + b.id + '|' + x.r.amountMin + '-' + x.r.amountMax,
+        splitFrom: { billId: b.id, billName: b.name, amountMin: keep.r.amountMin, amountMax: keep.r.amountMax, rangeText: billRangeText(keep.r) },
+        name: billNiceName(b.name) + ' · ~' + (med >= 100 ? '$' + Math.round(med) : '$' + med.toFixed(2)),
+        storeId: b.storeId || null, categoryId: b.categoryId || null, carKey: b.carKey || '',
+        amountMin: x.r.amountMin, amountMax: x.r.amountMax, rangeText: billRangeText(x.r),
+        frequency: x.k, expected: stats.expected, dayLo: stats.dayLo, dayHi: stats.dayHi,
+        ticked: true
+      });
+    });
+  });
   return out;
 }
 
@@ -641,26 +776,31 @@ async function renderBillDetail() {
   }).join('');
 
   let ruleHtml;
-  if (bill.recurringId) {
-    const rule = state.rules.find((r) => r.id === bill.recurringId);
-    ruleHtml = `<p class="debt-note" style="margin:0 0 10px">This bill comes from ${rule ? 'a recurring entry' : 'a recurring entry that no longer exists'}, so its day and amount follow that schedule. Change it in Settings → Recurring entries.</p>
-      <button class="btn" onclick="goTab('more','main','recurring')"><i class="ti ti-repeat"></i> Open recurring entries</button>
-      <button class="btn" style="margin-top:8px" onclick="hideRecurringBill('${bill.recurringId}')"><i class="ti ti-eye-off"></i> Don't show as a bill</button>`;
-  } else {
-    const row = (label, val) => `<div class="bill-rule-row"><span>${label}</span><span>${val}</span></div>`;
-    ruleHtml = `<div class="bill-rule-head"><span>Counts Finance entries where</span><button class="bill-linkbtn" onclick="goEditBill('${bill.id}')">Edit</button></div>
+  const row = (label, val) => `<div class="bill-rule-row"><span>${label}</span><span>${val}</span></div>`;
+  const rule = bill.recurringId ? state.rules.find((r) => r.id === bill.recurringId) : null;
+  const recNote = bill.recurringId ? `<p class="debt-note" style="margin:0 0 10px">Comes from ${rule ? 'a recurring entry' : 'a recurring entry that no longer exists'}: the entries it creates always count toward this bill.${bill.virtual ? ' Tap Edit to rename it or change which past payments count.' : ''}</p>` : '';
+  const carText = bill.carKey === '-' ? 'No car' : bill.carKey ? esc(billCarLabel(bill.carKey, state.lookups)) : 'Any';
+  const amtRange = billHasAmountRange(bill) ? billRangeText({ amountMin: bill.amountMin != null && bill.amountMin !== '' ? Number(bill.amountMin) : null, amountMax: bill.amountMax != null && bill.amountMax !== '' ? Number(bill.amountMax) : null }) : '';
+  const ruleRows = (`
       <div class="bill-rule">
         ${row('Category', bill.categoryId ? esc(billNiceName((state.lookups.cats.get(bill.categoryId) || {}).name || 'Deleted category')) : 'Any')}
         ${row('Store', bill.storeId ? esc(billNiceName((state.lookups.payees.get(bill.storeId) || {}).name || 'Deleted store')) : 'Any')}
-        ${row('Car', bill.carKey ? esc(billCarLabel(bill.carKey, state.lookups)) : 'Any')}
-      </div>
-      <p class="debt-note">Matches ${stats.entryCount} past entr${stats.entryCount === 1 ? 'y' : 'ies'}. Two in the same month are added together.</p>
+        ${row('Car', carText)}
+        ${amtRange ? row('Amount', amtRange) : ''}
+        ${bill.descContains ? row('Description contains', '“' + esc(bill.descContains) + '”') : ''}
+      </div>`);
+  ruleHtml = `${recNote}
+      <div class="bill-rule-head"><span>${bill.recurringId ? (billCriteriaCount(bill) ? 'Also counts past entries where' : 'Past entries') : 'Counts Finance entries where'}</span><button class="bill-linkbtn" onclick="goEditBill('${bill.id}')">Edit</button></div>
+      ${bill.recurringId && !billCriteriaCount(bill) ? '<p class="debt-note" style="margin:0 0 6px">None yet. Edit to count payments you logged before the recurring entry started.</p>' : ruleRows}
+      <p class="debt-note">Matches ${stats.entryCount} entr${stats.entryCount === 1 ? 'y' : 'ies'}. Two in the same month are added together.</p>
       <div class="bill-rule" style="margin-top:12px">
         ${row('How often', BILL_FREQS[bill.frequency].label + (bill.dueMonth && bill.frequency !== 'monthly' ? ' · ' + BILL_MONTH_NAMES[bill.dueMonth - 1] : ''))}
         ${row('Day of the month', bill.fixedDay ? 'Set · ' + billOrdinal(bill.fixedDay) : 'Auto' + (billDayText(stats) ? ' · ' + billDayText(stats) : ''))}
         ${row('Amount', fixedAmt ? 'Fixed · ' + fmtMoney(bill.fixedAmount) : 'Auto · avg of last ' + BILL_ESTIMATE_COUNT)}
-      </div>`;
-  }
+      </div>
+      ${bill.recurringId ? `<div class="debt-actions" style="margin-top:12px">
+        <button class="btn" onclick="goTab('more','main','recurring')"><i class="ti ti-repeat"></i> Recurring entries</button>
+        <button class="btn" onclick="hideRecurringBill('${bill.recurringId}')"><i class="ti ti-eye-off"></i> Don't show as a bill</button></div>` : ''}`;
 
   $main.innerHTML = `
     <div class="back" style="margin-bottom:14px;cursor:pointer" onclick="goBillsMain()"><i class="ti ti-arrow-left"></i> <span style="font-family:'Fraunces',serif;font-size:17px;margin-left:6px">${esc(bill.name)}</span></div>
@@ -698,13 +838,33 @@ async function deleteBill(id) {
 async function hideRecurringBill(ruleId) {
   if (!confirm('Hide this recurring entry from Bills? The recurring entry itself keeps running.')) return;
   await saveBillRec({ id: 'billhide-' + ruleId, ignoredRecurringId: ruleId, name: 'Hidden recurring bill' });
+  const edited = (await getActiveBillRecs()).filter((r) => r.recurringId === ruleId);
+  for (const r of edited) { r.deleted = true; await saveBillRec(r); }
   goBillsMain();
 }
 
 // ---------- Add / edit a bill ----------
 
 function goAddBill() { billEditId = null; billFormDraft = null; currentTab = 'bills'; currentView = 'billForm'; route(); }
-function goEditBill(id) { billEditId = id; billFormDraft = null; currentTab = 'bills'; currentView = 'billForm'; route(); }
+// A bill from a recurring entry has no saved record until it's first edited; editing
+// it saves one (id "recbill-<rule id>") that stands in for it from then on.
+async function goEditBill(id) {
+  billFormDraft = null;
+  if (String(id).startsWith('rec-')) {
+    const state = await loadBillsState();
+    const v = state.bills.find((b) => b.id === id);
+    if (!v) return goBillsMain();
+    billEditId = 'recbill-' + v.recurringId;
+    billFormDraft = {
+      name: v.name, recurringId: v.recurringId, categoryId: v.categoryId || '', storeId: v.storeId || '', carKey: v.carKey || '', amountMin: null, amountMax: null, descContains: '',
+      frequency: v.frequency, fixedDay: v.fixedDay || null, fixedAmount: v.fixedAmount, dueMonth: null,
+      dayMode: v.fixedDay ? 'set' : 'auto', amountMode: v.fixedAmount != null ? 'fixed' : 'auto'
+    };
+  } else {
+    billEditId = id;
+  }
+  currentTab = 'bills'; currentView = 'billForm'; route();
+}
 
 // "Track as a bill" on a Finance entry: the form opens filled in from that entry —
 // its store if it has one (else its category), plus its car tag — with how often
@@ -721,11 +881,20 @@ async function trackEntryAsBill(entryId) {
   const draft = {
     name: carNames ? base + ' · ' + carNames : base,
     categoryId: store ? '' : (e.categoryId || ''), storeId: e.storeId || '', carKey,
+    amountMin: null, amountMax: null, descContains: '',
     frequency: 'monthly', fixedDay: null, fixedAmount: null, dueMonth: null, dayMode: 'auto', amountMode: 'auto'
   };
   const entries = await getActiveEntries();
-  const matched = entries.filter((x) => billMatches(draft, x));
-  const kind = billClassifyGroup(billMonthTotals(matched), billMonthOf(todayStr()));
+  const matched = entries.filter((x) => billRuleMatches(draft, x));
+  // Same store at clearly different amounts (Google: yours and your dad's)? Start the
+  // rule on this entry's own amount group, so the two don't get lumped together.
+  const clusters = billAmountClusters(matched);
+  if (clusters.length >= 2) {
+    const ranges = billClusterRanges(clusters);
+    const i = clusters.findIndex((c) => c.some((x) => x.id === e.id));
+    if (i >= 0) { draft.amountMin = ranges[i].amountMin; draft.amountMax = ranges[i].amountMax; }
+  }
+  const kind = billClassifyGroup(billMonthTotals(entries.filter((x) => billRuleMatches(draft, x))), billMonthOf(todayStr()));
   if (kind === 'every2' || kind === 'yearly') draft.frequency = kind;
   billEditId = null;
   billFormDraft = draft;
@@ -735,45 +904,68 @@ async function trackEntryAsBill(entryId) {
   route();
 }
 
+function billNum(v) { return v == null || v === '' || isNaN(Number(v)) ? null : Number(v); }
+
 async function renderBillForm() {
   const existing = billEditId ? await DB.get('bills', billEditId) : null;
   if (!billFormDraft) {
     billFormDraft = existing ? {
-      name: existing.name || '', categoryId: existing.categoryId || '', storeId: existing.storeId || '', carKey: existing.carKey || '',
+      name: existing.name || '', recurringId: existing.recurringId || null,
+      categoryId: existing.categoryId || '', storeId: existing.storeId || '', carKey: existing.carKey || '',
+      amountMin: billNum(existing.amountMin), amountMax: billNum(existing.amountMax), descContains: existing.descContains || '',
       frequency: existing.frequency || 'monthly', fixedDay: existing.fixedDay || null, fixedAmount: existing.fixedAmount != null ? existing.fixedAmount : null,
       dueMonth: existing.dueMonth || null,
       dayMode: existing.fixedDay ? 'set' : 'auto', amountMode: existing.fixedAmount != null && existing.fixedAmount !== '' ? 'fixed' : 'auto'
-    } : { name: '', categoryId: '', storeId: '', carKey: '', frequency: 'monthly', fixedDay: null, fixedAmount: null, dueMonth: null, dayMode: 'auto', amountMode: 'auto' };
+    } : { name: '', recurringId: null, categoryId: '', storeId: '', carKey: '', amountMin: null, amountMax: null, descContains: '', frequency: 'monthly', fixedDay: null, fixedAmount: null, dueMonth: null, dayMode: 'auto', amountMode: 'auto' };
   }
   const f = billFormDraft;
-  const [cats, payees, cars, entries] = await Promise.all([DB.getAll('categories'), DB.getAll('payees'), DB.getAll('cars'), getActiveEntries()]);
+  const isRec = !!f.recurringId;
+  const editing = !!existing || isRec;
+  const [cats, payees, cars, entries, bstate] = await Promise.all([DB.getAll('categories'), DB.getAll('payees'), DB.getAll('cars'), getActiveEntries(), loadBillsState()]);
   window.__billFormEntries = entries;
+  // Entries other bills already count — never offered as "left out" from this one.
+  const selfIds = new Set([billEditId, f.recurringId ? 'rec-' + f.recurringId : null].filter(Boolean));
+  window.__billFormTaken = new Set(Array.from(bstate.entryToBill.entries()).filter(([, bid]) => !selfIds.has(bid)).map(([eid]) => eid));
   const catOpts = cats.filter((c) => !c.deleted && c.type === 'expense' && (!c.hidden || c.id === f.categoryId)).sort((a, b) => a.name.localeCompare(b.name));
   const storeOpts = payees.filter((p) => !p.deleted).sort((a, b) => a.name.localeCompare(b.name));
-  // Car options: each car, plus every car split that Finance entries actually use.
+  // Car options: no car, each car, plus every car split that Finance entries actually use.
   const carMap = new Map(cars.filter((c) => !c.deleted).map((c) => [c.id, c.name]));
   const splitKeys = new Set();
   entries.forEach((e) => { if (Array.isArray(e.carSplit) && e.carSplit.length > 1) splitKeys.add(billEntryCarKey(e)); });
   if (f.carKey && f.carKey.includes(',')) splitKeys.add(f.carKey);
-  const carOpts = Array.from(carMap.entries()).map(([id, name]) => ({ key: id, label: name }))
+  const carOpts = [{ key: '-', label: 'No car (e.g. house insurance)' }]
+    .concat(Array.from(carMap.entries()).map(([id, name]) => ({ key: id, label: name })))
     .concat(Array.from(splitKeys).map((k) => ({ key: k, label: k.split(',').map((id) => carMap.get(id) || 'Car').join(' + ') + ' (split)' })));
   if (f.carKey && !carOpts.some((o) => o.key === f.carKey)) carOpts.push({ key: f.carKey, label: 'Deleted car' });
 
   const sel = (id, current, opts, anyLabel) => `<select id="${id}" onchange="billFormRead();billFormPreview()">
     <option value="">${anyLabel}</option>${opts.map((o) => `<option value="${o.key}" ${o.key === current ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}</select>`;
   const toggle = (field, val, label) => `<button type="button" class="btn-toggle ${f[field] === val ? 'active-neutral' : ''}" onclick="billFormSet('${field}','${val}')">${label}</button>`;
+  const backTo = existing || isRec ? `openBill('${existing ? existing.id : 'rec-' + f.recurringId}')` : 'goBillsMain()';
 
   $main.innerHTML = `
-    <div class="back" style="margin-bottom:14px;cursor:pointer" onclick="${existing ? `openBill('${existing.id}')` : 'goBillsMain()'}"><i class="ti ti-arrow-left"></i> <span style="font-family:'Fraunces',serif;font-size:17px;margin-left:6px">${existing ? 'Edit bill' : 'Track a bill'}</span></div>
+    <div class="back" style="margin-bottom:14px;cursor:pointer" onclick="${backTo}"><i class="ti ti-arrow-left"></i> <span style="font-family:'Fraunces',serif;font-size:17px;margin-left:6px">${editing ? 'Edit bill' : 'Track a bill'}</span></div>
     <div class="field"><label class="field-label" for="bf_name">Name</label><input id="bf_name" placeholder="Hydro Ottawa" value="${esc(f.name)}" oninput="billFormRead()"></div>
-    <label class="field-label">Count Finance entries that match</label>
+    ${isRec ? `<p class="debt-note" style="margin:-6px 0 12px">This bill comes from a recurring entry. Renaming it here doesn't change the recurring entry, and the entries it creates always count.</p>` : ''}
+    <label class="field-label">${isRec ? 'Also count past entries that match' : 'Count Finance entries that match'}</label>
     <div class="card tight" style="background:var(--surface)">
       <div class="field"><label class="field-label" for="bf_store">Store</label>${sel('bf_store', f.storeId, storeOpts.map((p) => ({ key: p.id, label: billNiceName(p.name) })), 'Any store')}</div>
       <div class="field"><label class="field-label" for="bf_cat">Category</label>${sel('bf_cat', f.categoryId, catOpts.map((c) => ({ key: c.id, label: billNiceName(c.name) })), 'Any category')}</div>
-      <div class="field" style="margin-bottom:4px"><label class="field-label" for="bf_car">Car</label>${sel('bf_car', f.carKey, carOpts, 'Any car, or none')}</div>
-      <p class="debt-note">Pick only what you need: a store on its own is usually enough. For car insurance, pick the category and the car (or the split).</p>
+      <div class="field"><label class="field-label" for="bf_car">Car</label>${sel('bf_car', f.carKey, carOpts, 'Any car, or none')}</div>
+      <div class="bill-extra">
+        <label class="field-label" for="bf_amin">Amount between</label>
+        <div class="bill-range"><input type="number" id="bf_amin" step="0.01" inputmode="decimal" placeholder="No minimum" aria-label="Lowest amount" value="${f.amountMin != null ? f.amountMin : ''}" oninput="billFormRead();billFormPreview()"><span>and</span><input type="number" id="bf_amax" step="0.01" inputmode="decimal" placeholder="No maximum" aria-label="Highest amount" value="${f.amountMax != null ? f.amountMax : ''}" oninput="billFormRead();billFormPreview()"></div>
+        <p class="debt-note" style="margin:4px 0 0">Optional. Tells two bills from the same store apart by price.</p>
+      </div>
+      <div class="bill-extra">
+        <label class="field-label" for="bf_desc">Description contains <span style="font-weight:400">· optional</span></label>
+        <input id="bf_desc" placeholder="e.g. Dad" value="${esc(f.descContains || '')}" oninput="billFormRead();billFormPreview()">
+        <p class="debt-note" style="margin:4px 0 0">Upper or lower case doesn't matter. Only counts entries where you typed it.</p>
+      </div>
+      <p class="debt-note">Pick only what you need: a store on its own is usually enough. For car insurance, pick the category and the car (or the split); for house insurance from the same company, pick “No car”.</p>
     </div>
     <div id="billFormPreview" class="bill-preview"></div>
+    <div id="billFormLeftOut"></div>
     <label class="field-label">How often</label>
     <div class="btn-toggle-row">${toggle('frequency', 'monthly', 'Monthly')}${toggle('frequency', 'every2', 'Every 2 months')}${toggle('frequency', 'yearly', 'Yearly')}</div>
     ${f.frequency !== 'monthly' ? `<div class="field"><label class="field-label" for="bf_month">${f.frequency === 'yearly' ? 'Month it comes out' : 'A month it comes out'}</label>
@@ -784,8 +976,8 @@ async function renderBillForm() {
     <label class="field-label">Amount</label>
     <div class="btn-toggle-row">${toggle('amountMode', 'auto', 'Auto · avg of last ' + BILL_ESTIMATE_COUNT)}${toggle('amountMode', 'fixed', 'Fixed amount')}</div>
     ${f.amountMode === 'fixed' ? `<div class="field"><input type="number" id="bf_amount" step="0.01" inputmode="decimal" placeholder="95.00" value="${f.fixedAmount != null ? f.fixedAmount : ''}" oninput="billFormRead()"></div>` : ''}
-    <button class="btn btn-primary" style="margin-top:6px" onclick="saveBillForm()">${existing ? 'Save changes' : 'Track this bill'}</button>
-    ${existing ? `<button class="btn" style="margin-top:10px;background:var(--red-soft);color:var(--red);border-color:var(--red)" onclick="deleteBill('${existing.id}')"><i class="ti ti-trash"></i> Stop tracking this bill</button>` : ''}
+    <button class="btn btn-primary" style="margin-top:6px" onclick="saveBillForm()">${editing ? 'Save changes' : 'Track this bill'}</button>
+    ${existing && !isRec ? `<button class="btn" style="margin-top:10px;background:var(--red-soft);color:var(--red);border-color:var(--red)" onclick="deleteBill('${existing.id}')"><i class="ti ti-trash"></i> Stop tracking this bill</button>` : ''}
   `;
   billFormPreview();
 }
@@ -796,52 +988,110 @@ function billFormRead() {
   if (v('bf_store') !== undefined) f.storeId = v('bf_store');
   if (v('bf_cat') !== undefined) f.categoryId = v('bf_cat');
   if (v('bf_car') !== undefined) f.carKey = v('bf_car');
+  if (v('bf_amin') !== undefined) f.amountMin = billNum(v('bf_amin'));
+  if (v('bf_amax') !== undefined) f.amountMax = billNum(v('bf_amax'));
+  if (v('bf_desc') !== undefined) f.descContains = v('bf_desc');
   if (v('bf_month') !== undefined) f.dueMonth = v('bf_month') ? Number(v('bf_month')) : null;
   if (v('bf_day') !== undefined) f.fixedDay = Math.max(0, Math.min(31, parseInt(v('bf_day'), 10) || 0)) || null;
   if (v('bf_amount') !== undefined) f.fixedAmount = v('bf_amount') === '' ? null : (parseFloat(v('bf_amount')) || 0);
 }
 function billFormSet(field, val) { billFormRead(); billFormDraft[field] = val; route(); }
-
-// The line under the rule: what it would match, so a too-loose or too-tight rule shows
-// before it's saved.
-function billFormPreview() {
-  const el = document.getElementById('billFormPreview');
-  const f = billFormDraft;
-  if (!el || !f) return;
-  const rule = { categoryId: f.categoryId || null, storeId: f.storeId || null, carKey: f.carKey || '' };
-  if (!billCriteriaCount(rule)) { el.className = 'bill-preview warn'; el.innerHTML = 'Pick a store, a category or a car so this bill knows which entries are its own.'; return; }
-  const matched = (window.__billFormEntries || []).filter((e) => billMatches(rule, e));
-  if (!matched.length) { el.className = 'bill-preview'; el.innerHTML = 'No past entries match yet. The day and amount fill in once the first one is logged — or set them below.'; return; }
-  const stats = billStats({ frequency: f.frequency }, matched);
-  const last = stats.keys.slice(-3).reverse().map((k) => fmtDate(stats.months.get(k).entries[0].date)).join(' · ');
-  const perMonth = matched.length / stats.keys.length;
-  el.className = 'bill-preview ok';
-  el.innerHTML = `<b>Matches ${matched.length} past entr${matched.length === 1 ? 'y' : 'ies'}.</b> ${billDayText(stats) ? 'Usually ' + billDayText(stats, true) + ', ' : ''}about ${billMoney(stats.avg)}. Last: ${last}.`
-    + (perMonth > 1.6 ? `<br><span style="color:#7a5508">That's ${perMonth.toFixed(1)} entries a month on average — this may be catching more than the bill. Try adding a store or a car.</span>` : '');
+function billFormRule(f) {
+  return { recurringId: f.recurringId || null, categoryId: f.categoryId || null, storeId: f.storeId || null, carKey: f.carKey || '', amountMin: f.amountMin, amountMax: f.amountMax, descContains: f.descContains || '' };
 }
 
-async function saveBillForm() {
+// The line under the rule: what it would match, so a too-loose or too-tight rule shows
+// before it's saved. Under it, when an amount range or description is set, what that
+// leaves out — with a one-tap way to track the left-out entries as their own bill.
+function billFormPreview() {
+  const el = document.getElementById('billFormPreview');
+  const lo = document.getElementById('billFormLeftOut');
+  const f = billFormDraft;
+  if (!el || !f) return;
+  if (lo) lo.innerHTML = '';
+  const rule = billFormRule(f);
+  const all = window.__billFormEntries || [];
+  if (!billCriteriaCount(rule) && !rule.recurringId) { el.className = 'bill-preview warn'; el.innerHTML = billHasAmountRange(rule) ? 'An amount range needs a store, a category or a car with it, or it would catch every expense at that price.' : 'Pick a store, a category or a car so this bill knows which entries are its own.'; return; }
+  const matched = all.filter((e) => billMatches(rule, e));
+  if (!matched.length) { el.className = 'bill-preview'; el.innerHTML = rule.recurringId ? 'No entries yet. The recurring entry adds one each time it runs — or pick a store above to count past payments.' : 'No past entries match yet. The day and amount fill in once the first one is logged — or set them below.'; }
+  else {
+    const stats = billStats({ frequency: f.frequency }, matched);
+    const last = stats.keys.slice(-3).reverse().map((k) => fmtDate(stats.months.get(k).entries[0].date)).join(' · ');
+    const perMonth = matched.length / stats.keys.length;
+    el.className = 'bill-preview ok';
+    el.innerHTML = `<b>Matches ${matched.length} entr${matched.length === 1 ? 'y' : 'ies'}.</b> ${billDayText(stats) ? 'Usually ' + billDayText(stats, true) + ', ' : ''}about ${billMoney(stats.avg)}. Last: ${last}.`
+      + (perMonth > 1.6 ? `<br><span style="color:#7a5508">That's ${perMonth.toFixed(1)} entries a month on average — this may be catching more than one bill. Try an amount range, a car or a description.</span>` : '');
+  }
+  // Left out by the amount range or description.
+  if (!lo || (!billHasAmountRange(rule) && !String(rule.descContains || '').trim()) || !billCriteriaCount({ ...rule, descContains: '' })) return;
+  const base = { ...rule, recurringId: null, amountMin: null, amountMax: null, descContains: '' };
+  const taken = window.__billFormTaken || new Set();
+  const left = all.filter((e) => billRuleMatches(base, e) && !billMatches(rule, e) && !taken.has(e.id));
+  if (left.length < 2) return;
+  const ls = billStats({ frequency: 'monthly' }, left);
+  const med = billMedian(left.map((e) => Number(e.amount)));
+  lo.innerHTML = `<button type="button" class="bill-leftout" onclick="billTrackLeftOut()">Left out by the ${billHasAmountRange(rule) ? 'amount' : 'description'}: <b>${left.length} entries around ${billMoney(med)}</b>${billDayText(ls) ? ', usually ' + billDayText(ls, true) : ''}. <span>Save this bill and track them as their own ›</span></button>`;
+}
+
+// Saves this bill, then opens a new one for the entries its amount range leaves out,
+// with the opposite side of the range filled in.
+async function billTrackLeftOut() {
+  billFormRead();
+  const f = billFormDraft;
+  const rule = billFormRule(f);
+  const base = { ...rule, recurringId: null, amountMin: null, amountMax: null, descContains: '' };
+  const taken = window.__billFormTaken || new Set();
+  const left = (window.__billFormEntries || []).filter((e) => billRuleMatches(base, e) && !billMatches(rule, e) && !taken.has(e.id));
+  if (!left.length) return;
+  const saved = await saveBillForm({ stay: true });
+  if (!saved) return;
+  const amounts = left.map((e) => Number(e.amount)).sort((a, b) => a - b);
+  let amountMin = null, amountMax = null;
+  if (billHasAmountRange(rule)) {
+    if (rule.amountMin != null && amounts[amounts.length - 1] < rule.amountMin) amountMax = Math.round((rule.amountMin - 0.01) * 100) / 100;
+    else if (rule.amountMax != null && amounts[0] > rule.amountMax) amountMin = Math.round((rule.amountMax + 0.01) * 100) / 100;
+    else { amountMin = Math.floor(amounts[0] * 0.8); amountMax = Math.ceil(amounts[amounts.length - 1] * 1.2); }
+  }
+  billEditId = null;
+  billFormDraft = {
+    name: (f.name || 'Bill') + ' (2)', recurringId: null,
+    categoryId: f.categoryId || '', storeId: f.storeId || '', carKey: f.carKey || '',
+    amountMin, amountMax, descContains: '',
+    frequency: 'monthly', fixedDay: null, fixedAmount: null, dueMonth: null, dayMode: 'auto', amountMode: 'auto'
+  };
+  route();
+}
+
+async function saveBillForm(opts) {
   billFormRead();
   const f = billFormDraft;
   const name = (f.name || '').trim();
-  if (!name) { alert('Give the bill a name.'); return; }
-  if (!f.categoryId && !f.storeId && !f.carKey) { alert('Pick a store, a category or a car for this bill.'); return; }
-  if (f.dayMode === 'set' && !f.fixedDay) { alert('Enter the day of the month, or switch Day back to Auto.'); return; }
-  if (f.amountMode === 'fixed' && (f.fixedAmount == null || f.fixedAmount === '')) { alert('Enter the amount, or switch Amount back to Auto.'); return; }
-  const rec = billEditId ? await DB.get('bills', billEditId) : { id: uid() };
+  const rule = billFormRule(f);
+  if (!name) { alert('Give the bill a name.'); return false; }
+  if (!f.recurringId && !billCriteriaCount(rule)) { alert('Pick a store, a category or a car for this bill.'); return false; }
+  if (f.amountMin != null && f.amountMax != null && f.amountMin > f.amountMax) { alert('The lowest amount is higher than the highest one.'); return false; }
+  if (f.dayMode === 'set' && !f.fixedDay) { alert('Enter the day of the month, or switch Day back to Auto.'); return false; }
+  if (f.amountMode === 'fixed' && (f.fixedAmount == null || f.fixedAmount === '')) { alert('Enter the amount, or switch Amount back to Auto.'); return false; }
+  const rec = (billEditId ? await DB.get('bills', billEditId) : null) || { id: billEditId || uid() };
   Object.assign(rec, {
     name,
+    recurringId: f.recurringId || null,
     categoryId: f.categoryId || null, storeId: f.storeId || null, carKey: f.carKey || '',
+    amountMin: f.amountMin != null ? f.amountMin : null, amountMax: f.amountMax != null ? f.amountMax : null,
+    descContains: (f.descContains || '').trim(),
     frequency: f.frequency,
     dueMonth: f.frequency === 'monthly' ? null : (f.dueMonth || null),
     fixedDay: f.dayMode === 'set' ? f.fixedDay : null,
     fixedAmount: f.amountMode === 'fixed' ? Number(f.fixedAmount) : null
   });
+  delete rec.deleted;
   await saveBillRec(rec);
+  billMarkSuggestSeen();
+  if (opts && opts.stay) return rec;
   billFormDraft = null;
   billEditId = null;
-  billMarkSuggestSeen();
   openBill(rec.id);
+  return rec;
 }
 
 // ---------- Suggested bills ----------
@@ -852,8 +1102,9 @@ async function renderBillSuggest() {
   const state = await loadBillsState();
   if (!billSuggestDraft) {
     const found = billDetectSuggestions(state.entries, new Set(state.entryToBill.keys()), state.lookups, state.today);
+    found.split = billDetectSplits(state.explicit, state.byBill, state.today);
     billSuggestDraft = { found, ticked: {} };
-    ['monthly', 'every2', 'yearly', 'notBill'].forEach((k) => found[k].forEach((s) => { billSuggestDraft.ticked[s.key] = s.ticked; }));
+    ['split', 'monthly', 'every2', 'yearly', 'notBill'].forEach((k) => found[k].forEach((s) => { billSuggestDraft.ticked[s.key] = s.ticked; }));
   }
   const { found, ticked } = billSuggestDraft;
   const fromSince = (() => {
@@ -862,7 +1113,7 @@ async function renderBillSuggest() {
   })();
   const sub = (s) => {
     // The name already says what it is; this line says what it matches on.
-    const what = s.storeName ? 'Store: ' + s.storeName : 'Category' + (s.carsLabel ? ' + car' : '') + ' match';
+    const what = (s.storeName ? 'Store: ' + s.storeName : 'Category' + (s.carsLabel ? ' + car' : '') + ' match') + (s.rangeText ? ' · ' + s.rangeText : '');
     const day = s.dayLo ? (s.dayLo === s.dayHi ? 'around the ' + billOrdinal(s.dayLo) : billOrdinal(s.dayLo) + '–' + billOrdinal(s.dayHi)) : '';
     if (s.frequency === 'yearly') return [what, 'last ' + billMonthLabel(s.lastKey, true)].filter(Boolean).join(' · ');
     return [what, day].filter(Boolean).join(' · ');
@@ -874,11 +1125,21 @@ async function renderBillSuggest() {
   </label>`;
   const section = (label, list, notBill) => list.length ? `<p class="bill-group">${label}</p><div class="card tight bill-list">${list.map((s) => row(s, notBill)).join('')}</div>` : '';
   const recurring = state.virtual;
-  const total = found.monthly.length + found.every2.length + found.yearly.length + found.notBill.length;
+  const total = found.monthly.length + found.every2.length + found.yearly.length + found.notBill.length + found.split.length;
+  const splitRow = (s) => {
+    const day = s.dayLo ? (s.dayLo === s.dayHi ? 'around the ' + billOrdinal(s.dayLo) : billOrdinal(s.dayLo) + '–' + billOrdinal(s.dayHi)) : '';
+    return `<label class="bill-row bill-check">
+    <input type="checkbox" ${ticked[s.key] ? 'checked' : ''} onchange="billSuggestDraft.ticked['${s.key}']=this.checked;billSuggestCount()">
+    <span class="bill-main"><span class="bill-name">${esc(s.name)}</span><span class="bill-sub">${esc([s.rangeText, day].filter(Boolean).join(' · '))}</span>
+      <span class="bill-sub">Your “${esc(s.splitFrom.billName)}” bill becomes ${esc(s.splitFrom.rangeText)}</span></span>
+    <span class="bill-right"><span class="bill-amt">${billMoney(s.expected, true)}</span></span>
+  </label>`;
+  };
 
   $main.innerHTML = `
     <div class="back" style="margin-bottom:14px;cursor:pointer" onclick="billMarkSuggestSeen();goBillsMain()"><i class="ti ti-arrow-left"></i> <span style="font-family:'Fraunces',serif;font-size:17px;margin-left:6px">Suggested bills</span></div>
     <div class="bill-banner">I looked through your Finance entries${fromSince ? ' since ' + fromSince : ''} for things that come back on a schedule. Tick the ones that are bills — you can change any of them later.</div>
+    ${found.split.length ? `<p class="bill-group">Looks like two bills in one</p><div class="card tight bill-list">${found.split.map(splitRow).join('')}</div>` : ''}
     ${section('Monthly', found.monthly)}
     ${section('Every 2 months', found.every2)}
     ${section('Yearly', found.yearly)}
@@ -905,11 +1166,19 @@ function billSuggestCount() {
 async function saveBillSuggest() {
   if (!billSuggestDraft) return;
   const { found, ticked } = billSuggestDraft;
-  const picks = ['monthly', 'every2', 'yearly', 'notBill'].flatMap((k) => found[k]).filter((s) => ticked[s.key]);
+  const picks = ['split', 'monthly', 'every2', 'yearly', 'notBill'].flatMap((k) => found[k] || []).filter((s) => ticked[s.key]);
+  const narrowed = new Set();
   for (const s of picks) {
+    // Splitting a bill you already track: narrow the existing one to its own amounts.
+    if (s.splitFrom && !narrowed.has(s.splitFrom.billId)) {
+      const rec = await DB.get('bills', s.splitFrom.billId);
+      if (rec) { rec.amountMin = s.splitFrom.amountMin; rec.amountMax = s.splitFrom.amountMax; await saveBillRec(rec); }
+      narrowed.add(s.splitFrom.billId);
+    }
     await saveBillRec({
       id: uid(), name: s.name,
       categoryId: s.categoryId || null, storeId: s.storeId || null, carKey: s.carKey || '',
+      amountMin: s.amountMin != null ? s.amountMin : null, amountMax: s.amountMax != null ? s.amountMax : null, descContains: '',
       frequency: s.frequency, dueMonth: null, fixedDay: null, fixedAmount: null
     });
   }
@@ -921,5 +1190,5 @@ async function saveBillSuggest() {
 
 // Node test hook — ignored in the browser.
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { billMatches, billEntryCarKey, billAssign, billMonthTotals, billStats, billDayRange, billDayText, billIsDueIn, billStatusIn, billNextDueKey, billClassifyGroup, billDetectSuggestions, billVirtualFromRecurring, billFreqForRecurring, billNiceName, billAddMonthsKey, billMonthsBetween };
+  module.exports = { billRuleMatches, billAmountClusters, billClusterRanges, billRangeText, billDetectSplits, billMatches, billEntryCarKey, billAssign, billMonthTotals, billStats, billDayRange, billDayText, billIsDueIn, billStatusIn, billNextDueKey, billClassifyGroup, billDetectSuggestions, billVirtualFromRecurring, billFreqForRecurring, billNiceName, billAddMonthsKey, billMonthsBetween };
 }
